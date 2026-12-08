@@ -2,21 +2,28 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Volume2, VolumeX, Target, Calculator, Eye, Swords, Calendar,
   BarChart3, RotateCcw, Download, Upload, Copy, Check, ChevronRight,
-  Flame, AlertTriangle, Play, Layers, Brain, X, Sparkles,
-  ShieldAlert, Repeat, Wind, Paintbrush, Award, Menu
+  ChevronDown, ChevronUp, Flame, AlertTriangle, Play, Layers, Brain,
+  X, Sparkles, ShieldAlert, ShieldCheck, Repeat, Wind, Paintbrush,
+  Menu, SlidersHorizontal, Bot, Zap, Shuffle, ArrowRight
 } from 'lucide-react';
 
 /* ============================================================================
-   1. CONSTANTS, RANKS & DEFAULT STATE
+   1. CONSTANTS, POSITIONS, ARCHETYPES & DEFAULT STATE
    ============================================================================ */
 
 const RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'];
 const RANK_DESC = [...RANKS].reverse(); // A, K, Q ... 2
 const SUITS = ['s', 'h', 'd', 'c'];
 const SUIT_SYMBOLS = { s: '♠', h: '♥', d: '♦', c: '♣' };
-const POSITIONS = ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+
+// Preflop acting order (6-Max)
+const PREFLOP_ORDER = ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+// Strict postflop acting order (OOP -> IP)
+const POSTFLOP_ORDER = ['SB', 'BB', 'UTG', 'HJ', 'CO', 'BTN'];
+
+const POSITIONS = PREFLOP_ORDER;
 const STACK_DEPTHS = ['20bb', '40bb', '100bb'];
-const NLH_SCENARIOS = ['RFI', '3-Bet', 'BB Defense'];
+const NLH_SCENARIOS = ['RFI', '3-Bet', 'Cold-Call', 'BB Defense'];
 
 const HAND_CATEGORIES = [
   'High Card',
@@ -31,7 +38,67 @@ const HAND_CATEGORIES = [
   'Royal Flush',
 ];
 
-const STORAGE_KEY = 'felt_labs_progress_v2';
+// Shared Villain Archetypes across Postflop Lab & Bot Arena
+const BOT_PROFILES = {
+  gto: {
+    key: 'gto',
+    name: 'GTO Solver-Lite',
+    short: 'GTO',
+    vpip: '24%',
+    cbet: '54%',
+    foldToCb: '44%',
+    agg: 'Balanced',
+    foldRate: 0.36,
+    bluffRate: 0.24,
+    badgeClass: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
+    desc: 'Balanced baseline with proper MDF and mixed bluff/value frequencies.',
+    exploitTip: 'Stick close to equilibrium frequencies, range advantage, and pot-odds math.',
+  },
+  nit: {
+    key: 'nit',
+    name: 'The Nit',
+    short: 'Nit',
+    vpip: '13%',
+    cbet: '46%',
+    foldToCb: '68%',
+    agg: 'Tight-Passive',
+    foldRate: 0.62,
+    bluffRate: 0.08,
+    badgeClass: 'bg-sky-500/15 border-sky-500/40 text-sky-300',
+    desc: 'Fit-or-fold, value-heavy, rarely bluffs big streets.',
+    exploitTip: 'Over-bluff with small 33% stabs and make disciplined folds against big bets/raises.',
+  },
+  station: {
+    key: 'station',
+    name: 'Calling Station',
+    short: 'Station',
+    vpip: '44%',
+    cbet: '38%',
+    foldToCb: '24%',
+    agg: 'Loose-Passive',
+    foldRate: 0.14,
+    bluffRate: 0.10,
+    badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-300',
+    desc: 'Calls down relentlessly with weak pairs and draws; rarely raises as a bluff.',
+    exploitTip: 'Cut low-equity bluffs, size UP value bets (66%–125%), and respect their rare big bets.',
+  },
+  lag: {
+    key: 'lag',
+    name: 'LAG Maniac',
+    short: 'LAG',
+    vpip: '38%',
+    cbet: '82%',
+    foldToCb: '35%',
+    agg: 'Hyper-Aggro',
+    foldRate: 0.28,
+    bluffRate: 0.46,
+    badgeClass: 'bg-rose-500/15 border-rose-500/40 text-rose-300',
+    desc: 'Barrels relentlessly and stabs wide whenever checked to.',
+    exploitTip: 'Check strong hands to induce/trap, bluff-catch wider, and check-raise strong equity.',
+  },
+};
+
+const STORAGE_KEY = 'felt_labs_progress_v21';
 
 function getUTCDateString() {
   return new Date().toISOString().slice(0, 10);
@@ -52,7 +119,7 @@ const DEFAULT_PROGRESS = {
   totalEvLoss: 0,
   lastWasMistake: false,
   consecutiveOptimal: 0,
-  consecutiveBlunders: 0,
+  consecutiveMistakes: 0,
   dailyGoal: 20,
   dailyHandsDate: getUTCDateString(),
   dailyHandsCount: 0,
@@ -69,8 +136,10 @@ const DEFAULT_PROGRESS = {
     'NLH Preflop RFI': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
     'SB vs BTN 3-Bet': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
     'PLO Hand Selection': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'PLO' },
-    'Monotone Board C-Bet': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
-    'Wet Board Postflop': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'PLO' },
+    'OOP Postflop Defense': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
+    'IP Postflop C-Betting': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
+    'Exploitative Postflop': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
+    'PLO Postflop Play': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'PLO' },
     'PLO Pot-Limit Math': { hands: 0, evLoss: 0, mode: 'math', variant: 'PLO' },
     'Pot Odds & MDF': { hands: 0, evLoss: 0, mode: 'math', variant: 'NLH' },
     'River Bluff-Catching': { hands: 0, evLoss: 0, mode: 'blockers', variant: 'NLH' },
@@ -132,7 +201,7 @@ class SoundEngine {
       filter.frequency.setValueAtTime(1850, now);
       filter.Q.value = 1.2;
       const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.16, now);
+      gain.gain.setValueAtTime(0.15, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
       noise.connect(filter);
       filter.connect(gain);
@@ -261,6 +330,9 @@ function parseCard(str) {
   return { rank, rankIdx: RANKS.indexOf(rank), suit, id: str };
 }
 
+/**
+ * Fast exact 5-card evaluator returning numeric score, hand category, and tiebreakers.
+ */
 function evaluate5(cards) {
   const ranks = [
     cards[0].rankIdx,
@@ -342,13 +414,16 @@ function evaluate5(cards) {
     tiebreakers[3] * 15 +
     tiebreakers[4];
 
-  return { score, category, label: HAND_CATEGORIES[category] };
+  return { score, category, tiebreakers, label: HAND_CATEGORIES[category] };
 }
 
+/**
+ * 7-card (or 5/6-card) No-Limit Hold'em evaluator.
+ */
 function evaluateNLH(hole, board) {
   const all = [...hole, ...board];
   const n = all.length;
-  if (n < 5) return { score: 0, category: 0, label: 'Preflop' };
+  if (n < 5) return { score: 0, category: 0, tiebreakers: [], label: 'Preflop' };
   let best = null;
   for (let a = 0; a < n - 4; a++) {
     for (let b = a + 1; b < n - 3; b++) {
@@ -366,11 +441,12 @@ function evaluateNLH(hole, board) {
 }
 
 /**
- * STRICT PLO Evaluator: EXACTLY 2 of 4 hole cards + EXACTLY 3 of board cards (60 combos on river).
+ * STRICT Pot-Limit Omaha evaluator:
+ * Must use EXACTLY 2 of the 4 hole cards and EXACTLY 3 of the board cards (60 combos on river).
  */
 function evaluatePLO(hole, board) {
   if (hole.length !== 4 || board.length < 3) {
-    return { score: 0, category: 0, label: 'Preflop' };
+    return { score: 0, category: 0, tiebreakers: [], label: 'Preflop' };
   }
   let best = null;
   const bn = board.length;
@@ -403,6 +479,9 @@ function calculateMaxPotBet(pot, currentBetToCall, playerCommitted = 0, trail = 
   return Math.round(maxRaiseTotal * 10) / 10;
 }
 
+/**
+ * Non-blocking chunked Monte Carlo equity simulator for NLH & PLO.
+ */
 function simulateEquityAsync(variant, heroHole, board, iterations = 600) {
   return new Promise((resolve) => {
     const usedIds = new Set([...heroHole, ...board].map((c) => c.id));
@@ -486,6 +565,17 @@ function getNLHGTOAction(r1Desc, r2Desc, position, scenario, stackDepth) {
     return { primary: 'Fold', freqs: { Raise: 0, Call: 0, Fold: 100 }, reason: `Too weak to profitably RFI from ${position} at ${stackDepth} given players left to act.` };
   }
 
+  if (scenario === 'Cold-Call') {
+    if (eff >= 84) {
+      return { primary: '3-Bet', freqs: { '3-Bet': 95, Call: 5, Fold: 0 }, reason: `Too strong to flat—3-bet from ${position} for value and isolation.` };
+    }
+    const callFloor = position === 'BTN' ? 58 : position === 'CO' ? 63 : 68;
+    if (eff >= callFloor && (isPair || suited || eff >= 72)) {
+      return { primary: 'Call', freqs: { '3-Bet': 10, Call: 90, Fold: 0 }, reason: `Strong implied-odds / equity-realization flat call from ${position} at ${stackDepth}.` };
+    }
+    return { primary: 'Fold', freqs: { '3-Bet': 0, Call: 0, Fold: 100 }, reason: `Facing an open from ${position}, flatting this combo gets squeezed or dominated too often.` };
+  }
+
   if (scenario === '3-Bet') {
     const valueT = position === 'BB' || position === 'SB' ? 81 : 83;
     const bluffLow = position === 'BTN' || position === 'SB' ? 62 : 66;
@@ -548,19 +638,19 @@ function analyzePLOHand(cards, position = 'CO') {
   let score = 32;
   const badges = [];
 
-  if (isDoubleSuited) { score += 20; badges.push({ label: 'Double-Suited', tone: 'emerald' }); }
-  else if (isSingleSuited) { score += 9; badges.push({ label: 'Single-Suited', tone: 'sky' }); }
-  else if (isTripleSuited) { score -= 4; badges.push({ label: 'Triple-Suited', tone: 'amber' }); }
-  else if (isRainbow) { score -= 10; badges.push({ label: 'Rainbow', tone: 'rose' }); }
+  if (isDoubleSuited) { score += 20; badges.push({ label: 'Double-Suited' }); }
+  else if (isSingleSuited) { score += 9; badges.push({ label: 'Single-Suited' }); }
+  else if (isTripleSuited) { score -= 4; badges.push({ label: 'Triple-Suited' }); }
+  else if (isRainbow) { score -= 10; badges.push({ label: 'Rainbow' }); }
 
-  if (hasNutSuit) { score += 11; badges.push({ label: 'Nut Flush Potential', tone: 'emerald' }); }
-  if (hasAA) { score += 32; badges.push({ label: 'Pocket Aces', tone: 'gold' }); }
-  else if (hasKK) { score += 20; badges.push({ label: 'Pocket Kings', tone: 'gold' }); }
-  else if (isDoublePaired) { score += 14; badges.push({ label: 'Double-Paired', tone: 'sky' }); }
-  if (isTripsOrQuads) { score -= 22; badges.push({ label: 'Dead Outs (Trips)', tone: 'rose' }); }
-  if (isRundown) { score += 22; badges.push({ label: totalSpan === 3 ? '0-Gap Rundown' : '1-Gap Rundown', tone: 'emerald' }); }
-  else if (isTightConnected) { score += 12; badges.push({ label: 'Connected', tone: 'sky' }); }
-  if (hasDangler) { score -= 11; badges.push({ label: 'Dangler', tone: 'amber' }); }
+  if (hasNutSuit) { score += 11; badges.push({ label: 'Nut Flush Potential' }); }
+  if (hasAA) { score += 32; badges.push({ label: 'Pocket Aces' }); }
+  else if (hasKK) { score += 20; badges.push({ label: 'Pocket Kings' }); }
+  else if (isDoublePaired) { score += 14; badges.push({ label: 'Double-Paired' }); }
+  if (isTripsOrQuads) { score -= 22; badges.push({ label: 'Dead Outs (Trips)' }); }
+  if (isRundown) { score += 22; badges.push({ label: totalSpan === 3 ? '0-Gap Rundown' : '1-Gap Rundown' }); }
+  else if (isTightConnected) { score += 12; badges.push({ label: 'Connected' }); }
+  if (hasDangler) { score -= 11; badges.push({ label: 'Dangler' }); }
 
   const highCards = sorted.filter((c) => c.rankIdx >= 8).length;
   score = Math.max(5, Math.min(100, Math.round(score + highCards * 3.5)));
@@ -584,7 +674,7 @@ function analyzePLOHand(cards, position = 'CO') {
 }
 
 /* ============================================================================
-   5. POSTFLOP, MATH BLITZ & BLOCKER PUZZLE GENERATORS
+   5. UPGRADED v2.1 POSTFLOP ENGINE (POSITION, PRIOR ACTION, DRAWS & EXPLOITS)
    ============================================================================ */
 
 function analyzeBoardTexture(board) {
@@ -611,26 +701,273 @@ function analyzeBoardTexture(board) {
   return tags;
 }
 
-function generatePostflopSpot(variant = 'NLH', rng = Math.random) {
+/**
+ * Evaluates exact made-hand tier AND flush/straight draw equity for both NLH and PLO.
+ */
+function analyzePostflopStrength(variant, heroHole, board, evalRes) {
+  const boardRanksDesc = [...board].map((c) => c.rankIdx).sort((a, b) => b - a);
+  const topBoardRank = boardRanksDesc[0];
+  const secondBoardRank = boardRanksDesc[1] ?? -1;
+  const isRiver = board.length === 5;
+
+  // Draw detection (only relevant on Flop & Turn)
+  let hasFlushDraw = false;
+  let hasNutFlushDraw = false;
+  let hasStraightDraw = false;
+  const drawTags = [];
+
+  if (!isRiver) {
+    const boardSuits = {};
+    board.forEach((c) => { boardSuits[c.suit] = (boardSuits[c.suit] || 0) + 1; });
+    const holeSuits = {};
+    heroHole.forEach((c) => { holeSuits[c.suit] = (holeSuits[c.suit] || 0) + 1; });
+
+    for (const s of SUITS) {
+      const bCnt = boardSuits[s] || 0;
+      const hCnt = holeSuits[s] || 0;
+      // Strict PLO requires 2 hole cards of that suit + 2 on board; NLH allows 1+3 or 2+2
+      const validFD = variant === 'PLO' ? hCnt >= 2 && bCnt >= 2 && evalRes.category < 5 : hCnt + bCnt === 4 && hCnt >= 1 && evalRes.category < 5;
+      if (validFD) {
+        hasFlushDraw = true;
+        if (heroHole.some((c) => c.suit === s && c.rankIdx === 12)) hasNutFlushDraw = true;
+      }
+    }
+
+    // Check 4-card straight windows (OESD / wrap)
+    const allRankSet = new Set([...heroHole, ...board].map((c) => c.rankIdx));
+    if (allRankSet.has(12)) allRankSet.add(-1); // Wheel ace
+    const holeRankSet = new Set(heroHole.map((c) => c.rankIdx));
+    const boardRankSet = new Set(board.map((c) => c.rankIdx));
+
+    for (let low = -1; low <= 8; low++) {
+      let inWin = 0;
+      let holeInWin = 0;
+      let boardInWin = 0;
+      for (let r = low; r < low + 5; r++) {
+        const mapped = r === -1 ? 12 : r;
+        if (allRankSet.has(r)) inWin++;
+        if (holeRankSet.has(mapped)) holeInWin++;
+        if (boardRankSet.has(mapped)) boardInWin++;
+      }
+      const validSD = variant === 'PLO' ? inWin >= 4 && holeInWin >= 2 && boardInWin >= 2 : inWin >= 4 && holeInWin >= 1;
+      if (validSD && evalRes.category < 4) {
+        hasStraightDraw = true;
+        break;
+      }
+    }
+
+    if (hasNutFlushDraw) drawTags.push('Nut Flush Draw');
+    else if (hasFlushDraw) drawTags.push('Flush Draw');
+    if (hasStraightDraw) drawTags.push(variant === 'PLO' ? 'Wrap / Straight Draw' : 'Straight Draw');
+  }
+
+  const isComboDraw = hasFlushDraw && hasStraightDraw;
+  const hasStrongDraw = isComboDraw || hasNutFlushDraw || (hasFlushDraw && evalRes.category >= 1);
+  const hasAnyDraw = hasFlushDraw || hasStraightDraw;
+
+  // Made hand tier classification
+  let tier = 'air';
+  let detailLabel = evalRes.label;
+
+  if (evalRes.category >= 3) {
+    tier = 'monster';
+  } else if (evalRes.category === 2) {
+    // Check if board itself is paired (so Hero only holds 1 pair + board pair)
+    const bRankCounts = {};
+    board.forEach((c) => { bRankCounts[c.rankIdx] = (bRankCounts[c.rankIdx] || 0) + 1; });
+    const boardPaired = Object.values(bRankCounts).some((v) => v >= 2);
+    tier = boardPaired ? 'medium' : 'strong';
+    detailLabel = boardPaired ? 'Two Pair (Board Paired)' : 'Two Pair';
+  } else if (evalRes.category === 1) {
+    const pairRank = evalRes.tiebreakers[0];
+    const kicker = evalRes.tiebreakers[1] ?? 0;
+    const isPocketPair = heroHole.filter((c) => c.rankIdx === pairRank).length >= 2;
+    if (isPocketPair && pairRank > topBoardRank) {
+      tier = 'strong';
+      detailLabel = 'Overpair';
+    } else if (pairRank === topBoardRank) {
+      tier = kicker >= 9 || variant === 'NLH' && kicker >= 8 ? 'strong' : 'medium';
+      detailLabel = tier === 'strong' ? 'Top Pair (Good Kicker)' : 'Top Pair (Weak Kicker)';
+    } else if (pairRank >= secondBoardRank) {
+      tier = 'medium';
+      detailLabel = 'Second / Middle Pair';
+    } else {
+      tier = 'weakPair';
+      detailLabel = 'Low / Bottom Pair';
+    }
+  } else if (hasStrongDraw) {
+    tier = 'strongDraw';
+    detailLabel = isComboDraw ? 'Combo Draw' : 'Nut Flush Draw';
+  } else if (hasAnyDraw) {
+    tier = 'weakDraw';
+    detailLabel = hasFlushDraw ? 'Flush Draw' : 'Straight Draw';
+  } else {
+    tier = 'air';
+    const hasAce = heroHole.some((c) => c.rankIdx === 12);
+    detailLabel = hasAce ? 'Ace-High' : 'Unimproved High Card';
+  }
+
+  return { tier, detailLabel, drawTags, hasStrongDraw, hasAnyDraw };
+}
+
+/**
+ * Generates a fully configured v2.1 Postflop Lab spot with:
+ * - Strict Hero/Villain positions & IP/OOP order
+ * - Preflop + Prior-Street + Current-Street action log
+ * - Context-aware legal actions (respecting PLO Pot-Limit max raise cap)
+ * - GTO Baseline + Archetype-Specific Exploitative Recommendation & Coach's Breakdown
+ */
+function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
+  const {
+    heroPosSetting = 'Random',
+    villainPosSetting = 'Random',
+    villainStyle = 'gto',
+    streetSetting = 'All',
+    nodeSetting = 'Auto', // 'Auto' | 'checked_to' | 'facing_bet'
+  } = config;
+
+  // 1. Resolve Hero & Villain positions (never equal)
+  let heroPos = heroPosSetting === 'Random' ? POSTFLOP_ORDER[Math.floor(rng() * POSTFLOP_ORDER.length)] : heroPosSetting;
+  let villainPos = villainPosSetting === 'Random' ? POSTFLOP_ORDER[Math.floor(rng() * POSTFLOP_ORDER.length)] : villainPosSetting;
+  if (heroPos === villainPos) {
+    const others = POSTFLOP_ORDER.filter((p) => p !== heroPos);
+    villainPos = others[Math.floor(rng() * others.length)];
+  }
+
+  // Strict postflop order: SB -> BB -> UTG -> HJ -> CO -> BTN
+  const heroPostIdx = POSTFLOP_ORDER.indexOf(heroPos);
+  const villainPostIdx = POSTFLOP_ORDER.indexOf(villainPos);
+  const heroIsIP = heroPostIdx > villainPostIdx;
+
+  // Determine Preflop Aggressor (PFR) realistically based on preflop order
+  const heroPreIdx = PREFLOP_ORDER.indexOf(heroPos);
+  const villainPreIdx = PREFLOP_ORDER.indexOf(villainPos);
+  let pfr = 'hero';
+  let is3BetPot = false;
+
+  if (heroPos === 'BB') {
+    pfr = rng() < 0.78 ? 'villain' : 'hero';
+    if (pfr === 'hero') is3BetPot = true;
+  } else if (villainPos === 'BB') {
+    pfr = rng() < 0.78 ? 'hero' : 'villain';
+    if (pfr === 'villain') is3BetPot = true;
+  } else {
+    // Earlier preflop seat opened; later seat either called or 3-bet
+    const heroOpenedFirst = heroPreIdx < villainPreIdx;
+    if (rng() < 0.25) {
+      is3BetPot = true;
+      pfr = heroOpenedFirst ? 'villain' : 'hero';
+    } else {
+      pfr = heroOpenedFirst ? 'hero' : 'villain';
+    }
+  }
+
+  // 2. Deal Hero Hole & Board
   const deck = shuffleDeck(createDeck(), rng);
   const holeCount = variant === 'PLO' ? 4 : 2;
   const heroHole = deck.slice(0, holeCount);
   const streets = ['Flop', 'Turn', 'River'];
-  const street = streets[Math.floor(rng() * 3)];
+  const street = streetSetting === 'All' ? streets[Math.floor(rng() * 3)] : streetSetting;
   const boardLen = street === 'Flop' ? 3 : street === 'Turn' ? 4 : 5;
   const board = deck.slice(holeCount, holeCount + boardLen);
 
+  // 3. Archetype, Pot, SPR & Action Timeline
+  const profile = BOT_PROFILES[villainStyle] || BOT_PROFILES.gto;
+  const basePot = is3BetPot ? 18 : 6;
+  const streetMult = street === 'Flop' ? 1 : street === 'Turn' ? 1.85 : 2.75;
+  const pot = Math.round(basePot * streetMult * 2) / 2;
+  const effStack = Math.max(15, Math.round((100 - pot / 2) * 2) / 2);
+  const spr = Number((effStack / Math.max(1, pot)).toFixed(1));
+
+  // Preflop narrative
+  const preflopSummary = is3BetPot
+    ? pfr === 'hero'
+      ? `Hero (${heroPos}) 3-bet to 9bb · Villain (${villainPos}) called · Pot ${basePot}bb · 100bb eff`
+      : `Villain (${villainPos}) 3-bet to 9bb · Hero (${heroPos}) called · Pot ${basePot}bb · 100bb eff`
+    : pfr === 'hero'
+    ? `Hero (${heroPos}) opened 2.5bb · Villain (${villainPos}) called · Pot ${basePot}bb · 100bb eff`
+    : `Villain (${villainPos}) opened 2.5bb · Hero (${heroPos}) called · Pot ${basePot}bb · 100bb eff`;
+
+  // Decide Node ('checked_to' vs 'facing_bet')
+  let node = nodeSetting;
+  if (node === 'Auto') {
+    const villainBetBias = villainStyle === 'lag' ? 0.68 : villainStyle === 'station' ? 0.34 : villainStyle === 'nit' ? 0.38 : 0.52;
+    const pfrBias = pfr === 'villain' ? 0.14 : -0.14;
+    node = rng() < Math.max(0.2, Math.min(0.85, villainBetBias + pfrBias)) ? 'facing_bet' : 'checked_to';
+  }
+
+  // Generate Previous-Street & Current-Street Explicit Action Timeline
+  const priorSteps = [];
+  let villainBetPct = 0;
+  let villainBetBB = 0;
+  let currentStreetAction = '';
+
+  if (street === 'Turn') {
+    if (heroIsIP) {
+      priorSteps.push(
+        pfr === 'hero'
+          ? `Flop: Villain (${villainPos}) checked → Hero (${heroPos}) bet 33% → Villain called`
+          : `Flop: Villain (${villainPos}) checked → Hero (${heroPos}) checked back`
+      );
+    } else {
+      priorSteps.push(
+        node === 'checked_to' && pfr === 'villain'
+          ? `Flop: Hero (${heroPos}) checked → Villain (${villainPos}) checked back`
+          : `Flop: Hero (${heroPos}) checked → Villain (${villainPos}) bet 33% → Hero called`
+      );
+    }
+  } else if (street === 'River') {
+    if (heroIsIP) {
+      priorSteps.push(`Flop: Villain (${villainPos}) checked → Hero (${heroPos}) bet 33% → Villain called`);
+      priorSteps.push(`Turn: Villain (${villainPos}) checked → Hero (${heroPos}) checked back`);
+    } else {
+      priorSteps.push(`Flop: Hero (${heroPos}) checked → Villain (${villainPos}) bet 33% → Hero called`);
+      priorSteps.push(
+        node === 'checked_to'
+          ? `Turn: Hero (${heroPos}) checked → Villain (${villainPos}) checked back`
+          : `Turn: Hero (${heroPos}) checked → Villain (${villainPos}) bet 66% → Hero called`
+      );
+    }
+  }
+
+  if (node === 'facing_bet') {
+    // Choose realistic villain bet sizing skewed by archetype
+    const sizePool =
+      villainStyle === 'lag'
+        ? [50, 66, 75, 100]
+        : villainStyle === 'station'
+        ? [33, 50, 66]
+        : villainStyle === 'nit'
+        ? [50, 66, 75]
+        : [33, 50, 66, 75];
+    villainBetPct = sizePool[Math.floor(rng() * sizePool.length)];
+    villainBetBB = Number(((pot * villainBetPct) / 100).toFixed(1));
+    const betVerb = pfr === 'villain' ? (street === 'Flop' ? 'C-Bets' : 'barrels') : 'Donk-Leads';
+
+    if (!heroIsIP) {
+      currentStreetAction = `${street}: Hero (${heroPos} · OOP) checks → Villain (${villainPos} · ${profile.name}) ${betVerb} ${villainBetPct}% pot (${villainBetBB}bb). Action on Hero!`;
+    } else {
+      currentStreetAction = `${street}: Villain (${villainPos} · OOP · ${profile.name}) ${betVerb} ${villainBetPct}% pot (${villainBetBB}bb) into you. Action on Hero (IP)!`;
+    }
+  } else {
+    // Checked to Hero OR Hero OOP first to act
+    if (!heroIsIP) {
+      if (street === 'Flop' && pfr === 'hero') {
+        currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act as the preflop aggressor vs Villain (${villainPos} · ${profile.name}).`;
+      } else if (street === 'Flop') {
+        currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act against preflop raiser Villain (${villainPos} · ${profile.name}).`;
+      } else {
+        currentStreetAction = `${street}: Villain (${villainPos} · ${profile.name}) checked back the previous street → Action is on Hero (${heroPos} · OOP) first to act (probe spot).`;
+      }
+    } else {
+      currentStreetAction = `${street}: Villain (${villainPos} · OOP · ${profile.name}) checks to you. Action on Hero (IP)!`;
+    }
+  }
+
+  // 4. Board Texture & Hand Evaluation
   const textures = analyzeBoardTexture(board);
   const evalRes = evaluateHand(variant, heroHole, board);
-  const heroPos = rng() > 0.4 ? 'BTN' : 'CO';
-  const villainPos = 'BB';
-  const pot = Math.round((6 + rng() * 14) * 2) / 2;
-  const spr = Math.round((2 + rng() * 8) * 10) / 10;
-
-  const actions =
-    variant === 'PLO'
-      ? ['Check', '33% Pot', '66% Pot', '100% Pot']
-      : ['Check', '33% Pot', '66% Pot', '125% Overbet'];
+  const strength = analyzePostflopStrength(variant, heroHole, board, evalRes);
 
   const isMonotone = textures.includes('Monotone');
   const isPaired = textures.includes('Paired');
@@ -638,61 +975,256 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random) {
   const isWet = textures.includes('Wet');
   const isBroadway = textures.includes('Broadway');
 
-  const rangeAdvPct = isBroadway || isDry || isPaired ? 68 : isWet ? 44 : 55;
-  const nutAdvPct = evalRes.category >= 3 ? 74 : isWet ? 40 : 58;
+  // Range & Nut Advantage Calculation
+  let rangeAdvPct = 50;
+  if (pfr === 'hero') rangeAdvPct += 12;
+  else rangeAdvPct -= 10;
+  if (heroIsIP) rangeAdvPct += 5;
+  else rangeAdvPct -= 5;
+  if (isBroadway || isDry || isPaired) rangeAdvPct += pfr === 'hero' ? 8 : -6;
+  if (isWet) rangeAdvPct += pfr === 'hero' ? -6 : 4;
+  rangeAdvPct = Math.max(25, Math.min(82, rangeAdvPct));
 
-  let optimal = 'Check';
-  let reason = '';
+  let nutAdvPct = 50;
+  if (strength.tier === 'monster') nutAdvPct += 24;
+  else if (strength.tier === 'strong') nutAdvPct += 12;
+  else if (isWet && pfr !== 'hero') nutAdvPct -= 10;
+  if (heroIsIP) nutAdvPct += 4;
+  nutAdvPct = Math.max(22, Math.min(85, nutAdvPct));
 
-  if (evalRes.category >= 4) {
-    optimal = variant === 'PLO' ? '100% Pot' : isDry ? '66% Pot' : '125% Overbet';
-    reason = `You hold a ${evalRes.label} with strong nut advantage on a ${textures.join(', ')} board (SPR ${spr}). Polarized large sizing maximizes value against capped calling ranges.`;
-  } else if (evalRes.category >= 2) {
-    optimal = '66% Pot';
-    reason = `Strong value (${evalRes.label}) on a ${textures.join(', ')} texture. Medium-large sizing charges draws while keeping worse pairs in.`;
-  } else if (evalRes.category === 1) {
-    if (isDry || isPaired) {
-      optimal = '33% Pot';
-      reason = `On a ${textures.join(', ')} board where ${heroPos} holds a clear range advantage, a small 33% range C-bet efficiently denies equity.`;
-    } else if (isMonotone) {
-      optimal = 'Check';
-      reason = `On Monotone boards, single-pair hands without flush redraws should check back to control the pot and protect your checking range.`;
+  // 5. Build Legal Context-Aware Actions
+  let actions = [];
+  let raiseActionLabel = '';
+  let maxActionLabel = '';
+
+  if (node === 'checked_to') {
+    const bigBetLabel = variant === 'PLO' ? '100% Pot' : '125% Overbet';
+    actions = ['Check', '33% Pot', '66% Pot', bigBetLabel];
+    maxActionLabel = bigBetLabel;
+  } else {
+    const callLabel = `Call ${villainBetBB}bb`;
+    const threeX = Number(Math.min(effStack, villainBetBB * 3).toFixed(1));
+    const maxPloRaise = calculateMaxPotBet(pot, villainBetBB, 0, 0);
+    const legalRaise = variant === 'PLO' ? Number(Math.min(effStack, maxPloRaise, threeX).toFixed(1)) : threeX;
+    raiseActionLabel = `${!heroIsIP ? 'Check-Raise' : 'Raise'} ${legalRaise}bb`;
+    maxActionLabel =
+      variant === 'PLO'
+        ? `Pot Raise (${Number(Math.min(effStack, maxPloRaise).toFixed(1))}bb)`
+        : `All-In (${effStack}bb)`;
+    actions = ['Fold', callLabel, raiseActionLabel, maxActionLabel];
+  }
+
+  // 6. Compute GTO Baseline Action
+  let gtoAction = actions[0];
+  let gtoReason = '';
+
+  if (node === 'checked_to') {
+    if (strength.tier === 'monster') {
+      gtoAction = isDry && street === 'Flop' && heroIsIP ? '33% Pot' : maxActionLabel;
+      gtoReason = `Monster hand (${strength.detailLabel}) gives strong nut advantage on ${textures.join(', ')} (SPR ${spr}); ${gtoAction} maximizes EV.`;
+    } else if (strength.tier === 'strong') {
+      gtoAction = isDry || isPaired ? (heroIsIP && pfr === 'hero' ? '33% Pot' : '66% Pot') : '66% Pot';
+      gtoReason = `Strong value (${strength.detailLabel}) plays cleanly for ${gtoAction} to charge draws and extract from worse pairs.`;
+    } else if (strength.tier === 'strongDraw') {
+      gtoAction = '66% Pot';
+      gtoReason = `High-equity semi-bluff (${strength.detailLabel}) benefits from fold equity plus strong nut-equity realization via ${gtoAction}.`;
+    } else if (strength.tier === 'medium') {
+      if (heroIsIP && pfr === 'hero' && (isDry || isPaired) && street === 'Flop') {
+        gtoAction = '33% Pot';
+        gtoReason = `With IP range advantage on a ${textures.join(', ')} flop, a small 33% range C-bet denies equity cheaply.`;
+      } else {
+        gtoAction = 'Check';
+        gtoReason = `Medium showdown value (${strength.detailLabel}) prefers pot control (${heroIsIP ? 'checking back' : 'checking OOP'}) to protect your checking range.`;
+      }
+    } else if (strength.tier === 'weakPair') {
+      gtoAction = 'Check';
+      gtoReason = `${strength.detailLabel} has modest showdown value but struggles against raises—checking realizes equity best.`;
+    } else if (strength.tier === 'weakDraw') {
+      gtoAction = heroIsIP && pfr === 'hero' && (isDry || isBroadway) && street !== 'River' ? '33% Pot' : 'Check';
+      gtoReason = gtoAction === '33% Pot'
+        ? `IP range advantage on a ${textures.join(', ')} board lets you semi-bluff ${strength.detailLabel} profitably for 33% pot.`
+        : `Low-equity draw (${strength.detailLabel}) ${heroIsIP ? 'takes a free card IP' : 'checks OOP to avoid getting raised off equity'}.`;
     } else {
-      optimal = 'Check';
-      reason = `Medium-strength One Pair on a dynamic texture plays best as a check-back to realize equity and avoid check-raises.`;
+      // air
+      if (heroIsIP && pfr === 'hero' && isDry && isBroadway && street === 'Flop') {
+        gtoAction = '33% Pot';
+        gtoReason = `High-frequency small 33% range C-bet prints EV on dry Broadway flops where the IP preflop aggressor dominates range advantage.`;
+      } else {
+        gtoAction = 'Check';
+        gtoReason = `${strength.detailLabel} lacks sufficient equity or range advantage on ${textures.join(', ')}—checking preserves chips.`;
+      }
     }
   } else {
-    if (isDry && isBroadway) {
-      optimal = '33% Pot';
-      reason = `High-frequency small 33% C-bet works profitably as a bluff on dry Broadway boards where the preflop aggressor crushes range advantage.`;
+    // Facing Bet GTO baseline
+    const callLabel = actions[1];
+    const facingBig = villainBetPct >= 66;
+    if (strength.tier === 'monster') {
+      gtoAction = facingBig && (isWet || street === 'River') ? maxActionLabel : raiseActionLabel;
+      gtoReason = `Holding ${strength.detailLabel} facing a ${villainBetPct}% bet justifies fast-playing with ${gtoAction} to get stacks in.`;
+    } else if (strength.tier === 'strong') {
+      gtoAction = !facingBig && isWet && street !== 'River' ? raiseActionLabel : callLabel;
+      gtoReason = gtoAction === callLabel
+        ? `${strength.detailLabel} comfortably defends as a ${callLabel} against a ${villainBetPct}% sizing while keeping Villain's bluffs in.`
+        : `${strength.detailLabel} can raise a small ${villainBetPct}% bet for value and protection on a wet board.`;
+    } else if (strength.tier === 'strongDraw') {
+      gtoAction = !facingBig && street === 'Flop' ? raiseActionLabel : callLabel;
+      gtoReason = gtoAction === callLabel
+        ? `Strong equity (${strength.detailLabel}) easily clears pot-odds break-even (~${Math.round((villainBetPct / (100 + 2 * villainBetPct)) * 100)}%) to call.`
+        : `Semi-bluff raising ${strength.detailLabel} against a small ${villainBetPct}% stab applies maximum fold pressure.`;
+    } else if (strength.tier === 'medium') {
+      gtoAction = villainBetPct >= 80 && (isMonotone || isWet) ? 'Fold' : callLabel;
+      gtoReason = gtoAction === callLabel
+        ? `${strength.detailLabel} is a solid MDF bluff-catcher facing ${villainBetPct}% pot.`
+        : `Facing a polarized large ${villainBetPct}% bet on a dynamic ${textures.join(', ')} texture, ${strength.detailLabel} falls below calling threshold.`;
+    } else if (strength.tier === 'weakPair' || strength.tier === 'weakDraw') {
+      gtoAction = villainBetPct <= 35 && street !== 'River' ? callLabel : 'Fold';
+      gtoReason = gtoAction === callLabel
+        ? `Cheap ${villainBetPct}% sizing gives immediate odds to peel with ${strength.detailLabel}.`
+        : `${strength.detailLabel} does not have enough equity or implied odds against a ${villainBetPct}% sizing—fold.`;
     } else {
-      optimal = 'Check';
-      reason = `Unimproved High Card on a ${textures.join(', ')} board lacks equity and fold equity; checking preserves chips.`;
+      gtoAction = 'Fold';
+      gtoReason = `${strength.detailLabel} misses the board with insufficient equity vs Villain's ${villainBetPct}% bet; clean fold.`;
     }
   }
 
+  // 7. Apply Exploitative Archetype Adjustment
+  let optimal = gtoAction;
+  let exploitNote = '';
+
+  if (villainStyle === 'nit') {
+    if (node === 'checked_to') {
+      if ((strength.tier === 'air' || strength.tier === 'weakDraw') && !isMonotone && street !== 'River') {
+        optimal = '33% Pot';
+        exploitNote = `Exploit vs The Nit (68% Fold-to-CB): Auto-profit by stabbing 33% pot with ${strength.detailLabel}—Nits massively over-fold unimproved hands.`;
+      } else if (strength.tier === 'monster' && optimal === maxActionLabel) {
+        optimal = '66% Pot';
+        exploitNote = `Exploit vs The Nit: Size down slightly to 66% pot so their tight medium pairs still call rather than snap-folding to an overbet.`;
+      }
+    } else {
+      // Facing bet from Nit
+      if (villainBetPct >= 50 && (strength.tier === 'medium' || strength.tier === 'weakPair' || strength.tier === 'weakDraw')) {
+        optimal = 'Fold';
+        exploitNote = `Exploit vs The Nit (13% VPIP · 8% Bluff): Their ${villainBetPct}% bet is heavily value-weighted. Over-fold bluff-catchers like ${strength.detailLabel}.`;
+      } else if (strength.tier === 'strong' && optimal === raiseActionLabel) {
+        optimal = actions[1]; // Call
+        exploitNote = `Exploit vs The Nit: Flat-call instead of raising—raising isolates you against a Nit's nutted sets/two-pairs.`;
+      }
+    }
+  } else if (villainStyle === 'station') {
+    if (node === 'checked_to') {
+      if (strength.tier === 'air' || strength.tier === 'weakDraw') {
+        optimal = 'Check';
+        exploitNote = `Exploit vs Calling Station (24% Fold-to-CB): Never bluff low-equity ${strength.detailLabel} into a player who refuses to fold.`;
+      } else if (strength.tier === 'monster') {
+        optimal = maxActionLabel;
+        exploitNote = `Exploit vs Calling Station: Size UP to ${maxActionLabel}! Stations call inelastic ranges, so print maximum value.`;
+      } else if (strength.tier === 'strong') {
+        optimal = variant === 'PLO' ? '100% Pot' : '66% Pot';
+        exploitNote = `Exploit vs Calling Station: Size UP your value bet (${optimal})—stations happily call larger sizings with worse pairs and weak draws.`;
+      } else if (strength.tier === 'medium') {
+        optimal = '66% Pot';
+        exploitNote = `Exploit vs Calling Station: Value-bet thinner (${strength.detailLabel}) for 66% pot instead of checking—they pay off with worse pairs and Ace-high.`;
+      }
+    } else {
+      // Facing bet from Calling Station
+      if (villainBetPct >= 66 && (strength.tier === 'medium' || strength.tier === 'weakPair')) {
+        optimal = 'Fold';
+        exploitNote = `Exploit vs Calling Station: Passive stations rarely bluff large sizings (${villainBetPct}%). Make an exploitative fold with ${strength.detailLabel}.`;
+      } else if (strength.tier === 'strongDraw' && optimal === raiseActionLabel) {
+        optimal = actions[1]; // Call
+        exploitNote = `Exploit vs Calling Station: Just Call with your draw—semi-bluff raising loses EV when Villain never folds.`;
+      }
+    }
+  } else if (villainStyle === 'lag') {
+    if (node === 'checked_to') {
+      if ((strength.tier === 'monster' || (!heroIsIP && strength.tier === 'strong')) && street !== 'River' && !isWet) {
+        optimal = 'Check';
+        exploitNote = `Exploit vs LAG Maniac (82% C-Bet/Stab): Check to induce! Trapping ${strength.detailLabel} lets the LAG hang themselves with wide bluffs.`;
+      } else if (strength.tier === 'air') {
+        optimal = 'Check';
+        exploitNote = `Exploit vs LAG Maniac: Avoid thin stabs with air—LAGs attack small bets with aggressive raises.`;
+      }
+    } else {
+      // Facing bet from LAG
+      if (strength.tier === 'medium' || (strength.tier === 'weakPair' && villainBetPct <= 66)) {
+        optimal = actions[1]; // Call
+        exploitNote = `Exploit vs LAG Maniac (82% C-Bet): Bluff-catch wider! Call with ${strength.detailLabel} to punish their massively over-bluffed range.`;
+      } else if (strength.tier === 'monster' || strength.tier === 'strongDraw') {
+        optimal = raiseActionLabel;
+        exploitNote = `Exploit vs LAG Maniac: Punish their wide ${villainBetPct}% stab with a ${raiseActionLabel}—forces folds from trash and builds pots vs stubborn calls.`;
+      }
+    }
+  }
+
+  const deviatedFromGTO = optimal !== gtoAction;
+  const reason = exploitNote || gtoReason;
+
+  // 8. Compute EV Loss Map per Action
   const evLossMap = {};
-  actions.forEach((a) => {
-    if (a === optimal) evLossMap[a] = 0;
-    else if (
-      (optimal === 'Check' && a === '33% Pot') ||
-      (optimal === '33% Pot' && a === 'Check') ||
-      (optimal === '66% Pot' && a !== 'Check')
-    ) {
-      evLossMap[a] = Number((0.45 + rng() * 0.35).toFixed(2));
+  const optIdx = actions.indexOf(optimal);
+  actions.forEach((a, idx) => {
+    if (a === optimal) {
+      evLossMap[a] = 0;
+    } else if (a === gtoAction && deviatedFromGTO) {
+      // Choosing GTO when an exploit is better is a minor missed-EV leak (~0.35bb)
+      evLossMap[a] = Number((0.30 + rng() * 0.20).toFixed(2));
+    } else if (Math.abs(idx - optIdx) === 1) {
+      evLossMap[a] = Number((0.55 + rng() * 0.45).toFixed(2));
     } else {
       evLossMap[a] = Number((1.35 + rng() * 1.45).toFixed(2));
     }
   });
 
-  const leakCategory = isMonotone ? 'Monotone Board C-Bet' : variant === 'PLO' ? 'Wet Board Postflop' : 'Monotone Board C-Bet';
+  const leakCategory =
+    variant === 'PLO'
+      ? 'PLO Postflop Play'
+      : villainStyle !== 'gto'
+      ? 'Exploitative Postflop'
+      : !heroIsIP
+      ? 'OOP Postflop Defense'
+      : 'IP Postflop C-Betting';
 
   return {
-    variant, street, heroHole, board, heroPos, villainPos, pot, spr,
-    textures, handLabel: evalRes.label, rangeAdvPct, nutAdvPct,
-    actions, optimal, evLossMap, reason, leakCategory,
+    variant,
+    street,
+    node,
+    heroHole,
+    board,
+    heroPos,
+    villainPos,
+    heroIsIP,
+    pfr,
+    is3BetPot,
+    villainStyle,
+    profile,
+    pot,
+    effStack,
+    spr,
+    villainBetPct,
+    villainBetBB,
+    preflopSummary,
+    priorSteps,
+    currentStreetAction,
+    textures,
+    handLabel: strength.detailLabel,
+    drawTags: strength.drawTags,
+    rangeAdvPct,
+    nutAdvPct,
+    actions,
+    optimal,
+    gtoAction,
+    deviatedFromGTO,
+    exploitNote,
+    gtoReason,
+    evLossMap,
+    reason,
+    leakCategory,
   };
 }
+
+/* ============================================================================
+   6. MATH BLITZ & BLOCKER PUZZLE GENERATORS
+   ============================================================================ */
 
 function generateMathQuestion(category = 'Mixed', rng = Math.random) {
   const cats = ['Outs', 'PotOdds', 'MDF', 'PLOPot'];
@@ -832,8 +1364,15 @@ const BLOCKER_SCENARIOS = [
 ];
 
 /* ============================================================================
-   6. SHARED UI: PLAYING CARD, SWIPE HOOK & SVG CHARTS
+   7. SHARED UI: PLAYING CARD, SWIPE HOOK, ARCHETYPE ICON & SVG CHARTS
    ============================================================================ */
+
+function ArchetypeIcon({ styleKey, className = 'w-3.5 h-3.5' }) {
+  if (styleKey === 'nit') return <ShieldCheck className={className} />;
+  if (styleKey === 'station') return <Eye className={className} />;
+  if (styleKey === 'lag') return <Flame className={className} />;
+  return <Bot className={className} />;
+}
 
 function useSwipe(onSwipeLeft, onSwipeRight, enabled = true) {
   const startX = useRef(null);
@@ -860,7 +1399,6 @@ function useSwipe(onSwipeLeft, onSwipeRight, enabled = true) {
 }
 
 function PlayingCard({ card, fourColor = true, size = 'md', faceDown = false }) {
-  // Sized so 4 PLO cards or 5 board cards fit cleanly on 360px screens
   const sizeClasses = {
     xs: 'w-8 h-11 text-[11px] rounded',
     sm: 'w-[50px] h-[72px] sm:w-14 sm:h-20 text-xs sm:text-sm rounded-md',
@@ -978,12 +1516,12 @@ function EloSparklineSVG({ history }) {
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28">
       <defs>
-        <linearGradient id="eloFillV2" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id="eloFillV21" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="#10B981" stopOpacity="0.3" />
           <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
         </linearGradient>
       </defs>
-      <polygon points={`10,${h - 15} ${pts.join(' ')} ${w - 10},${h - 15}`} fill="url(#eloFillV2)" />
+      <polygon points={`10,${h - 15} ${pts.join(' ')} ${w - 10},${h - 15}`} fill="url(#eloFillV21)" />
       <polyline fill="none" stroke="#10B981" strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" points={pts.join(' ')} />
       {pts.length > 0 && (() => {
         const [lx, ly] = pts[pts.length - 1].split(',');
@@ -994,7 +1532,7 @@ function EloSparklineSVG({ history }) {
 }
 
 /* ============================================================================
-   7. MODE 1: PREFLOP DOJO (DRILL + 13x13 MATRIX + PAINT-THE-RANGE QUIZ)
+   8. MODE 1: PREFLOP DOJO (DRILL + 13x13 MATRIX + PAINT-THE-RANGE QUIZ)
    ============================================================================ */
 
 function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
@@ -1004,18 +1542,16 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   const [stackDepth, setStackDepth] = useState('100bb');
   const [selectedCell, setSelectedCell] = useState(null);
 
-  // Paint-the-Range state
   const [painted, setPainted] = useState(() => new Set());
   const [paintGrade, setPaintGrade] = useState(null);
 
-  // Drill State
   const [drillHand, setDrillHand] = useState(null);
   const [drillResult, setDrillResult] = useState(null);
 
   const dealNewDrill = useCallback(() => {
     soundEngine.playCard();
     const deck = shuffleDeck(createDeck());
-    const pos = POSITIONS[Math.floor(Math.random() * POSITIONS.length)];
+    const pos = scenario === 'BB Defense' ? 'BB' : POSITIONS[Math.floor(Math.random() * POSITIONS.length)];
     if (variant === 'PLO') {
       const cards = deck.slice(0, 4);
       const analysis = analyzePLOHand(cards, pos);
@@ -1059,7 +1595,15 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
           type: 'preflop',
           variant,
           evLoss,
-          payload: { cards: drillHand.cards, pos: drillHand.pos, scenario, stackDepth, optimal, reason: variant === 'PLO' ? drillHand.analysis.reason : drillHand.gto.reason, options: actionOptions },
+          payload: {
+            cards: drillHand.cards,
+            pos: drillHand.pos,
+            scenario,
+            stackDepth,
+            optimal,
+            reason: variant === 'PLO' ? drillHand.analysis.reason : drillHand.gto.reason,
+            options: actionOptions,
+          },
         });
       }
 
@@ -1075,14 +1619,12 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     [drillHand, drillResult, variant, scenario, stackDepth, actionOptions, onRecordDecision, onQueueSRS]
   );
 
-  // Swipe support on Drill card: Left = Fold, Right = Raise/3-Bet
   const { handlers: swipeHandlers, deltaX } = useSwipe(
     () => !drillResult && handleAnswer('Fold'),
     () => !drillResult && handleAnswer(actionOptions[actionOptions.length - 1]),
     (subMode === 'drill' || variant === 'PLO') && !drillResult
   );
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e) => {
       if (e.target.tagName === 'INPUT') return;
@@ -1099,7 +1641,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [subMode, variant, drillResult, dealNewDrill, actionOptions, handleAnswer]);
 
-  // Paint-the-Range Grading
   const togglePaintCell = (code) => {
     if (paintGrade) return;
     triggerHaptic(8);
@@ -1171,12 +1712,12 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 
         {variant === 'NLH' && (
           <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto justify-between sm:justify-end">
-            <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+            <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 overflow-x-auto">
               {NLH_SCENARIOS.map((s) => (
                 <button
                   key={s}
                   onClick={() => { setScenario(s); resetPaint(); }}
-                  className={`px-2 py-1 rounded text-[11px] font-medium transition ${
+                  className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap transition ${
                     scenario === s ? 'bg-slate-700 text-emerald-400' : 'text-slate-400 hover:text-white'
                   }`}
                 >
@@ -1252,7 +1793,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
             </div>
           )}
 
-          {/* Touch-Friendly 13x13 Grid */}
           <div className="bg-[#111827] border border-slate-800 rounded-xl p-2 sm:p-3">
             <div className="grid gap-[2px]" style={{ gridTemplateColumns: 'repeat(13, minmax(0, 1fr))' }}>
               {RANK_DESC.map((_, r) =>
@@ -1297,7 +1837,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
             </div>
           </div>
 
-          {/* Sticky Detail Strip for Matrix Study */}
           {subMode === 'matrix' && (
             <div className="bg-[#111827] border border-slate-800 rounded-xl p-3.5">
               {selectedCell ? (
@@ -1328,14 +1867,12 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
           )}
         </div>
       ) : (
-        /* Rapid-Fire Felt Drill (NLH & PLO) with Swipe Gestures */
         drillHand && (
           <div
             {...swipeHandlers}
             style={{ transform: `translateX(${deltaX * 0.35}px)` }}
             className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-7 shadow-2xl relative transition-transform duration-75 touch-pan-y select-none"
           >
-            {/* Swipe Visual Indicator */}
             {Math.abs(deltaX) > 20 && (
               <div className={`absolute top-3 right-3 px-2.5 py-1 rounded-full text-xs font-bold font-mono ${deltaX < 0 ? 'bg-rose-500 text-white' : 'bg-emerald-500 text-slate-950'}`}>
                 {deltaX < 0 ? '← FOLD' : `${actionOptions[actionOptions.length - 1].toUpperCase()} →`}
@@ -1361,14 +1898,12 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               </span>
             </div>
 
-            {/* Cards */}
             <div className="flex justify-center gap-1.5 sm:gap-3 my-6">
               {drillHand.cards.map((c) => (
                 <PlayingCard key={c.id} card={c} fourColor={fourColor} size="lg" />
               ))}
             </div>
 
-            {/* PLO Structure Badges */}
             {variant === 'PLO' && drillResult && (
               <div className="flex flex-wrap justify-center gap-1.5 mb-4">
                 <span className="px-2.5 py-1 rounded-md bg-slate-950/80 border border-slate-700 text-xs font-mono text-amber-400 font-bold">
@@ -1382,7 +1917,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               </div>
             )}
 
-            {/* Thumb-Zone Action Dock */}
             <div className={`grid gap-2.5 mt-5 ${actionOptions.length === 2 ? 'grid-cols-2' : actionOptions.length === 3 ? 'grid-cols-3' : 'grid-cols-2 sm:grid-cols-4'}`}>
               {actionOptions.map((act, idx) => {
                 const isSelected = drillResult?.choice === act;
@@ -1407,7 +1941,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               })}
             </div>
 
-            {/* Coach's Breakdown */}
             {drillResult && (
               <div className="mt-5 bg-slate-950/90 border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -1437,22 +1970,63 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 }
 
 /* ============================================================================
-   8. MODE 2: POSTFLOP C-BET & TEXTURE LAB
+   9. MODE 2: UPGRADED v2.1 POSTFLOP LAB (CONFIG, ACTION LOG & EXPLOITS)
    ============================================================================ */
 
 function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
-  const [spot, setSpot] = useState(() => generatePostflopSpot(variant));
+  const [configOpen, setConfigOpen] = useState(true);
+  const [heroPosSetting, setHeroPosSetting] = useState('Random');
+  const [villainPosSetting, setVillainPosSetting] = useState('Random');
+  const [villainStyle, setVillainStyle] = useState('gto');
+  const [streetSetting, setStreetSetting] = useState('All');
+  const [nodeSetting, setNodeSetting] = useState('Auto'); // 'Auto' | 'checked_to' | 'facing_bet'
+
+  const labConfig = useMemo(
+    () => ({ heroPosSetting, villainPosSetting, villainStyle, streetSetting, nodeSetting }),
+    [heroPosSetting, villainPosSetting, villainStyle, streetSetting, nodeSetting]
+  );
+
+  const [spot, setSpot] = useState(() => generatePostflopSpot(variant, Math.random, labConfig));
   const [result, setResult] = useState(null);
+
+  // Prevent Hero and Villain from ever sharing the same seat
+  const handleHeroPosChange = (pos) => {
+    triggerHaptic(8);
+    if (pos !== 'Random' && pos === villainPosSetting) {
+      if (heroPosSetting !== 'Random') {
+        setVillainPosSetting(heroPosSetting); // Clean swap!
+      } else {
+        const alt = POSTFLOP_ORDER.find((p) => p !== pos) || 'BTN';
+        setVillainPosSetting(alt);
+      }
+    }
+    setHeroPosSetting(pos);
+  };
+
+  const handleVillainPosChange = (pos) => {
+    triggerHaptic(8);
+    if (pos !== 'Random' && pos === heroPosSetting) {
+      if (villainPosSetting !== 'Random') {
+        setHeroPosSetting(villainPosSetting); // Clean swap!
+      } else {
+        const alt = POSTFLOP_ORDER.find((p) => p !== pos) || 'BB';
+        setHeroPosSetting(alt);
+      }
+    }
+    setVillainPosSetting(pos);
+  };
 
   const nextSpot = useCallback(() => {
     soundEngine.playCard();
-    setSpot(generatePostflopSpot(variant));
+    setSpot(generatePostflopSpot(variant, Math.random, labConfig));
     setResult(null);
-  }, [variant]);
+  }, [variant, labConfig]);
 
+  // Regenerate cleanly whenever variant or config changes
   useEffect(() => {
-    nextSpot();
-  }, [nextSpot]);
+    setSpot(generatePostflopSpot(variant, Math.random, labConfig));
+    setResult(null);
+  }, [variant, labConfig]);
 
   const handleAction = useCallback(
     (action) => {
@@ -1465,7 +2039,7 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
       } else {
         soundEngine.playError();
         triggerHaptic([35, 30, 35]);
-        if (evLoss >= 0.35) {
+        if (evLoss >= 0.30) {
           onQueueSRS({
             type: 'postflop',
             variant: spot.variant,
@@ -1480,8 +2054,9 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     [result, spot, onRecordDecision, onQueueSRS]
   );
 
+  // Swipe support: Left = passive (Check/Fold), Right = middle action (Call / 33% Bet)
   const { handlers: swipeHandlers, deltaX } = useSwipe(
-    () => !result && handleAction('Check'),
+    () => !result && handleAction(spot.actions[0]),
     () => !result && handleAction(spot.actions[1]),
     !result
   );
@@ -1489,8 +2064,10 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   useEffect(() => {
     const onKey = (e) => {
       if (e.target.tagName === 'INPUT') return;
-      if (e.code === 'Space' && result) { e.preventDefault(); nextSpot(); }
-      else if (!result && ['1', '2', '3', '4'].includes(e.key)) {
+      if (e.code === 'Space' && result) {
+        e.preventDefault();
+        nextSpot();
+      } else if (!result && ['1', '2', '3', '4'].includes(e.key)) {
         const act = spot.actions[Number(e.key) - 1];
         if (act) handleAction(act);
       }
@@ -1499,118 +2076,392 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [result, nextSpot, spot, handleAction]);
 
+  const seatChoices = ['Random', ...POSTFLOP_ORDER];
+
   return (
-    <div
-      {...swipeHandlers}
-      style={{ transform: `translateX(${deltaX * 0.3}px)` }}
-      className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-7 shadow-2xl space-y-5 transition-transform duration-75 touch-pan-y select-none"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold">
-            {spot.street.toUpperCase()} • {spot.variant}
-          </span>
-          <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold tabular-nums">
-            POT {spot.pot}bb • SPR {spot.spr}
-          </span>
-        </div>
-        <div className="flex flex-wrap gap-1">
-          {spot.textures.map((t) => (
-            <span key={t} className="px-2 py-0.5 rounded bg-slate-950/70 border border-emerald-500/30 text-[11px] font-semibold text-emerald-200">
-              {t}
+    <div className="space-y-3">
+      {/* Collapsible / Compact Lab Config Bar */}
+      <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
+        <button
+          onClick={() => setConfigOpen((o) => !o)}
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-800/40 transition touch-manipulation"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="font-bold text-white">Lab Config</span>
+            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-[11px] text-emerald-300">
+              {heroPosSetting === 'Random' ? 'Hero: Rnd' : `Hero: ${heroPosSetting}`} vs {villainPosSetting === 'Random' ? 'Vil: Rnd' : `Vil: ${villainPosSetting}`}
             </span>
-          ))}
-        </div>
-      </div>
-
-      {/* Board */}
-      <div className="text-center space-y-1.5">
-        <div className="text-[11px] uppercase tracking-widest text-emerald-200/70 font-semibold">Board ({spot.heroPos} vs {spot.villainPos})</div>
-        <div className="flex justify-center gap-1.5 sm:gap-2.5">
-          {spot.board.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="sm" />)}
-        </div>
-      </div>
-
-      {/* Hero Hand */}
-      <div className="text-center space-y-1.5">
-        <div className="text-[11px] uppercase tracking-widest text-emerald-200/70 font-semibold">Your Hand • {spot.handLabel}</div>
-        <div className="flex justify-center gap-1.5 sm:gap-2.5">
-          {spot.heroHole.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="md" />)}
-        </div>
-      </div>
-
-      {/* Thumb-Zone Action Dock */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        {spot.actions.map((act, i) => {
-          const isOpt = result && act === spot.optimal;
-          const isPicked = result && act === result.action;
-          let cls = 'bg-slate-950/85 hover:bg-slate-900 border-slate-700 text-white';
-          if (result) {
-            if (isOpt) cls = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
-            else if (isPicked) cls = 'bg-rose-500/85 text-white border-rose-400';
-            else cls = 'bg-slate-950/40 text-slate-500 border-slate-800';
-          }
-          return (
-            <button
-              key={act}
-              disabled={!!result}
-              onClick={() => handleAction(act)}
-              className={`min-h-[54px] px-3 rounded-xl border text-sm font-bold transition active:scale-95 touch-manipulation flex items-center justify-center gap-1.5 ${cls}`}
-            >
-              <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
-              {act}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Coach's Breakdown */}
-      {result && (
-        <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className={`font-bold text-sm ${result.isCorrect ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {result.isCorrect ? 'OPTIMAL SIZING' : `SUBOPTIMAL (Best: ${spot.optimal})`}
+            <span className={`px-2 py-0.5 rounded border font-mono text-[11px] ${BOT_PROFILES[villainStyle].badgeClass}`}>
+              {BOT_PROFILES[villainStyle].short}
             </span>
-            <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-400 tabular-nums">
-              EV Loss: -{result.evLoss.toFixed(2)}bb
+            <span className="hidden sm:inline px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-[11px] text-slate-300">
+              {streetSetting} · {nodeSetting === 'Auto' ? 'Auto Node' : nodeSetting === 'facing_bet' ? 'Facing Bet' : 'Checked To / Lead'}
             </span>
           </div>
+          {configOpen ? <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" /> : <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />}
+        </button>
 
-          {/* Range / Nut Advantage Meters */}
-          <div className="grid grid-cols-2 gap-3 text-[11px] font-mono">
-            <div>
-              <div className="flex justify-between text-slate-400 mb-1">
-                <span>Range Adv</span><span className="text-emerald-400">{spot.rangeAdvPct}%</span>
+        {configOpen && (
+          <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-800/80 space-y-3">
+            {/* Hero & Villain Position Selectors */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                  <span>Hero Position</span>
+                  <span className="text-emerald-400/80">Postflop Order: SB → BTN</span>
+                </div>
+                <div className="grid grid-cols-7 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  {seatChoices.map((p) => (
+                    <button
+                      key={`hero-${p}`}
+                      onClick={() => handleHeroPosChange(p)}
+                      className={`py-1.5 rounded text-[10px] sm:text-xs font-mono font-bold transition touch-manipulation ${
+                        heroPosSetting === p
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      {p === 'Random' ? 'RND' : p}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                <div className="h-full bg-emerald-400" style={{ width: `${spot.rangeAdvPct}%` }} />
+
+              <div className="space-y-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                  <span>Villain Position</span>
+                  <span className="text-slate-500">Auto-swaps if equal</span>
+                </div>
+                <div className="grid grid-cols-7 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  {seatChoices.map((p) => (
+                    <button
+                      key={`vil-${p}`}
+                      onClick={() => handleVillainPosChange(p)}
+                      className={`py-1.5 rounded text-[10px] sm:text-xs font-mono font-bold transition touch-manipulation ${
+                        villainPosSetting === p
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      {p === 'Random' ? 'RND' : p}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-            <div>
-              <div className="flex justify-between text-slate-400 mb-1">
-                <span>Nut Adv</span><span className="text-amber-400">{spot.nutAdvPct}%</span>
+
+            {/* Villain Archetype 4-Way Toggle */}
+            <div className="space-y-1">
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                Villain Archetype (Exploitative Engine)
               </div>
-              <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                <div className="h-full bg-amber-400" style={{ width: `${spot.nutAdvPct}%` }} />
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {Object.values(BOT_PROFILES).map((prof) => {
+                  const active = villainStyle === prof.key;
+                  return (
+                    <button
+                      key={prof.key}
+                      onClick={() => { setVillainStyle(prof.key); triggerHaptic(10); }}
+                      className={`p-2 rounded-lg border text-left transition touch-manipulation ${
+                        active
+                          ? 'bg-slate-800 border-emerald-400 ring-1 ring-emerald-400/40'
+                          : 'bg-slate-900/90 border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className={`text-xs font-bold flex items-center gap-1.5 ${active ? 'text-white' : 'text-slate-300'}`}>
+                          <ArchetypeIcon styleKey={prof.key} className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          {prof.name}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                        VPIP {prof.vpip} · FCB {prof.foldToCb}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Spot Node Filter & Street Filter */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">Spot Node Filter</div>
+                <div className="grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  {[
+                    { id: 'Auto', label: 'Auto' },
+                    { id: 'checked_to', label: 'Checked / Lead' },
+                    { id: 'facing_bet', label: 'Facing Bet' },
+                  ].map((n) => (
+                    <button
+                      key={n.id}
+                      onClick={() => { setNodeSetting(n.id); triggerHaptic(8); }}
+                      className={`py-1.5 px-1 rounded text-[11px] font-semibold transition touch-manipulation ${
+                        nodeSetting === n.id ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {n.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">Street Filter</div>
+                <div className="grid grid-cols-4 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  {['All', 'Flop', 'Turn', 'River'].map((st) => (
+                    <button
+                      key={st}
+                      onClick={() => { setStreetSetting(st); triggerHaptic(8); }}
+                      className={`py-1.5 rounded text-[11px] font-semibold transition touch-manipulation ${
+                        streetSetting === st ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
+        )}
+      </div>
 
-          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{spot.reason}</p>
+      {/* Explicit Action Timeline Right Above the Felt */}
+      <div className="bg-[#111827] border border-slate-800 rounded-xl p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
+            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-bold uppercase text-[10px]">Preflop</span>
+            <span>{spot.preflopSummary}</span>
+          </div>
           <button
             onClick={nextSpot}
-            className="w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-1.5 ml-auto active:scale-95 transition"
+            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-mono text-slate-300 flex items-center gap-1"
+            title="Deal new spot"
           >
-            Next Spot <ChevronRight className="w-4 h-4" />
+            <Shuffle className="w-3 h-3" /> New Spot
           </button>
         </div>
-      )}
+
+        {spot.priorSteps.length > 0 && (
+          <div className="space-y-1 pl-2 border-l-2 border-slate-700">
+            {spot.priorSteps.map((stepStr, idx) => (
+              <div key={idx} className="text-[11px] font-mono text-slate-400">
+                {stepStr}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Highlighted Current Street Action Before Hero */}
+        <div className={`rounded-lg px-3 py-2 border text-xs sm:text-sm font-medium flex items-start gap-2 ${
+          spot.node === 'facing_bet'
+            ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+            : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-100'
+        }`}>
+          <ArrowRight className={`w-4 h-4 shrink-0 mt-0.5 ${spot.node === 'facing_bet' ? 'text-amber-400' : 'text-emerald-400'}`} />
+          <span>{spot.currentStreetAction}</span>
+        </div>
+      </div>
+
+      {/* Felt Table */}
+      <div
+        {...swipeHandlers}
+        style={{ transform: `translateX(${deltaX * 0.3}px)` }}
+        className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-4 transition-transform duration-75 touch-pan-y select-none"
+      >
+        {/* Villain Seat Strip & IP/OOP Badges */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/65 border border-emerald-900/60 rounded-xl p-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-xs font-bold text-white">
+              VILLAIN: {spot.villainPos}
+            </span>
+            <span className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+              !spot.heroIsIP
+                ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                : 'bg-slate-800 border-slate-600 text-slate-300'
+            }`}>
+              {!spot.heroIsIP ? 'IP' : 'OOP'}
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-bold flex items-center gap-1 ${spot.profile.badgeClass}`}>
+              <ArchetypeIcon styleKey={spot.villainStyle} className="w-3 h-3" />
+              {spot.profile.name}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-300">
+            <span>VPIP {spot.profile.vpip}</span>
+            <span>·</span>
+            <span>CB {spot.profile.cbet}</span>
+            <span>·</span>
+            <span>FCB {spot.profile.foldToCb}</span>
+          </div>
+        </div>
+
+        {/* Pot, SPR & Board Texture Tags */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="px-2.5 py-1 rounded-full bg-slate-950/80 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold">
+              {spot.street.toUpperCase()} · {spot.variant}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold tabular-nums">
+              POT {spot.pot}bb · SPR {spot.spr}
+            </span>
+            {spot.node === 'facing_bet' && (
+              <span className="px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/45 text-rose-300 font-mono text-xs font-bold tabular-nums">
+                TO CALL: {spot.villainBetBB}bb ({spot.villainBetPct}%)
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {spot.textures.map((t) => (
+              <span key={t} className="px-2 py-0.5 rounded bg-slate-950/75 border border-emerald-500/30 text-[11px] font-semibold text-emerald-200">
+                {t}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Board Cards */}
+        <div className="text-center space-y-1.5 py-1">
+          <div className="text-[11px] uppercase tracking-widest text-emerald-200/70 font-semibold">Community Board</div>
+          <div className="flex justify-center gap-1.5 sm:gap-2.5">
+            {spot.board.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="sm" />)}
+          </div>
+        </div>
+
+        {/* Hero Seat & Cards */}
+        <div className="text-center space-y-2">
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <span className="px-2.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 font-mono text-xs font-bold text-amber-300">
+              HERO: {spot.heroPos}
+            </span>
+            <span className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+              spot.heroIsIP
+                ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                : 'bg-rose-500/20 border-rose-400/40 text-rose-300'
+            }`}>
+              {spot.heroIsIP ? 'IP (In Position)' : 'OOP (Out of Position)'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-950/75 border border-slate-700 text-xs font-semibold text-white">
+              {spot.handLabel}
+            </span>
+            {spot.drawTags.map((d) => (
+              <span key={d} className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-[11px] font-semibold text-sky-300">
+                + {d}
+              </span>
+            ))}
+          </div>
+
+          <div className="flex justify-center gap-1.5 sm:gap-2.5">
+            {spot.heroHole.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="md" />)}
+          </div>
+        </div>
+
+        {/* Context-Aware Thumb-Zone Action Buttons */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+          {spot.actions.map((act, i) => {
+            const isOpt = result && act === spot.optimal;
+            const isPicked = result && act === result.action;
+            let cls = 'bg-slate-950/85 hover:bg-slate-900 border-slate-700 text-white';
+            if (result) {
+              if (isOpt) cls = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
+              else if (isPicked) cls = 'bg-rose-500/85 text-white border-rose-400';
+              else cls = 'bg-slate-950/40 text-slate-500 border-slate-800';
+            }
+            return (
+              <button
+                key={act}
+                disabled={!!result}
+                onClick={() => handleAction(act)}
+                className={`min-h-[54px] px-2.5 rounded-xl border text-xs sm:text-sm font-bold transition active:scale-95 touch-manipulation flex items-center justify-center gap-1.5 ${cls}`}
+              >
+                <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
+                <span className="leading-tight text-center">{act}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Coach's Breakdown (GTO vs Exploitative) */}
+        {result && (
+          <div className="bg-slate-950/95 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`font-bold text-sm ${result.isCorrect ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {result.isCorrect
+                    ? spot.villainStyle === 'gto' ? 'OPTIMAL GTO PLAY' : `OPTIMAL EXPLOIT VS ${spot.profile.short.toUpperCase()}`
+                    : `SUBOPTIMAL (Best: ${spot.optimal})`}
+                </span>
+                <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-400 tabular-nums">
+                  EV Loss: -{result.evLoss.toFixed(2)}bb
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400">
+                GTO Baseline: <strong className="text-slate-200">{spot.gtoAction}</strong>
+              </span>
+            </div>
+
+            {/* Explicit Exploitative Adjustment Callout */}
+            {spot.villainStyle !== 'gto' && (
+              <div className={`rounded-lg p-2.5 border text-xs space-y-1 ${
+                spot.deviatedFromGTO
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                  : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+              }`}>
+                <div className="font-mono font-bold text-[11px] uppercase flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  {spot.deviatedFromGTO
+                    ? `Exploitative Deviation: GTO ${spot.gtoAction} → ${spot.optimal} vs ${spot.profile.name}`
+                    : `Aligned with GTO vs ${spot.profile.name}`}
+                </div>
+                <div className="text-slate-300">
+                  {spot.exploitNote || spot.profile.exploitTip}
+                </div>
+              </div>
+            )}
+
+            {/* Range / Nut Advantage Meters */}
+            <div className="grid grid-cols-2 gap-3 text-[11px] font-mono">
+              <div>
+                <div className="flex justify-between text-slate-400 mb-1">
+                  <span>Hero Range Adv ({spot.heroPos})</span>
+                  <span className="text-emerald-400">{spot.rangeAdvPct}%</span>
+                </div>
+                <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-full bg-emerald-400" style={{ width: `${spot.rangeAdvPct}%` }} />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-400 mb-1">
+                  <span>Hero Nut Adv</span>
+                  <span className="text-amber-400">{spot.nutAdvPct}%</span>
+                </div>
+                <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-full bg-amber-400" style={{ width: `${spot.nutAdvPct}%` }} />
+                </div>
+              </div>
+            </div>
+
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              <strong className="text-slate-100">Coach&apos;s Note:</strong> {spot.gtoReason}
+            </p>
+
+            <button
+              onClick={nextSpot}
+              className="w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-1.5 ml-auto active:scale-95 transition"
+            >
+              Next Spot <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
 /* ============================================================================
-   9. MODE 3: MATH BLITZ (60s TIMED ARCADE)
+   10. MODE 3: MATH BLITZ (60s TIMED ARCADE)
    ============================================================================ */
 
 function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }) {
@@ -1671,6 +2522,21 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
     setFeedback(null);
     setQuestion(generateMathQuestion(category));
   }, [category]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!active || e.target.tagName === 'INPUT') return;
+      if (e.code === 'Space' && feedback) {
+        e.preventDefault();
+        continueAfterMiss();
+      } else if (!feedback && ['1', '2', '3', '4'].includes(e.key)) {
+        const opt = question.options[Number(e.key) - 1];
+        if (opt) handleOption(opt);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, feedback, question, handleOption, continueAfterMiss]);
 
   return (
     <div className="space-y-4">
@@ -1751,7 +2617,7 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
           <p className="text-base sm:text-xl font-semibold text-white text-center leading-snug">{question.prompt}</p>
 
           <div className="grid grid-cols-2 gap-3 max-w-lg mx-auto">
-            {question.options.map((opt) => {
+            {question.options.map((opt, idx) => {
               let cls = 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white';
               if (feedback) {
                 if (opt === feedback.correct) cls = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
@@ -1763,8 +2629,9 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
                   key={opt}
                   disabled={!!feedback}
                   onClick={() => handleOption(opt)}
-                  className={`min-h-[60px] rounded-xl border font-mono text-lg font-bold transition active:scale-95 touch-manipulation ${cls}`}
+                  className={`min-h-[60px] rounded-xl border font-mono text-lg font-bold transition active:scale-95 touch-manipulation flex items-center justify-center gap-1.5 ${cls}`}
                 >
+                  <span className="hidden sm:inline text-xs opacity-50">[{idx + 1}]</span>
                   {opt}
                 </button>
               );
@@ -1786,7 +2653,7 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
 }
 
 /* ============================================================================
-   10. MODE 4: BLOCKER & NUT-READING DETECTIVE
+   11. MODE 4: BLOCKER & NUT-READING DETECTIVE
    ============================================================================ */
 
 function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
@@ -1794,31 +2661,49 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
   const [result, setResult] = useState(null);
   const scenario = BLOCKER_SCENARIOS[idx % BLOCKER_SCENARIOS.length];
 
-  const handleSelect = (opt) => {
-    if (result) return;
-    const isCorrect = opt === scenario.optimal;
-    const evLoss = isCorrect ? 0 : 1.45;
-    if (isCorrect) { soundEngine.playCorrect(); triggerHaptic(20); }
-    else {
-      soundEngine.playError();
-      triggerHaptic([35, 30, 35]);
-      onQueueSRS({ type: 'blocker', variant: scenario.variant, evLoss, payload: scenario });
-    }
-    setResult({ opt, isCorrect, evLoss });
-    onRecordDecision({ skillKey: 'blockers', evLoss, leakCategory: 'River Bluff-Catching', mode: 'blockers' });
-  };
+  const handleSelect = useCallback(
+    (opt) => {
+      if (result) return;
+      const isCorrect = opt === scenario.optimal;
+      const evLoss = isCorrect ? 0 : 1.45;
+      if (isCorrect) { soundEngine.playCorrect(); triggerHaptic(20); }
+      else {
+        soundEngine.playError();
+        triggerHaptic([35, 30, 35]);
+        onQueueSRS({ type: 'blocker', variant: scenario.variant, evLoss, payload: scenario });
+      }
+      setResult({ opt, isCorrect, evLoss });
+      onRecordDecision({ skillKey: 'blockers', evLoss, leakCategory: 'River Bluff-Catching', mode: 'blockers' });
+    },
+    [result, scenario, onRecordDecision, onQueueSRS]
+  );
 
-  const nextPuzzle = () => {
+  const nextPuzzle = useCallback(() => {
     soundEngine.playCard();
     setIdx((i) => (i + 1) % BLOCKER_SCENARIOS.length);
     setResult(null);
-  };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      if (e.code === 'Space' && result) {
+        e.preventDefault();
+        nextPuzzle();
+      } else if (!result && ['1', '2', '3', '4'].includes(e.key)) {
+        const opt = scenario.options[Number(e.key) - 1];
+        if (opt) handleSelect(opt);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [result, nextPuzzle, scenario, handleSelect]);
 
   return (
     <div className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-7 shadow-2xl space-y-5">
       <div className="flex items-center justify-between">
         <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold">
-          {scenario.variant} • BLOCKER #{(idx % BLOCKER_SCENARIOS.length) + 1}
+          {scenario.variant} · BLOCKER #{(idx % BLOCKER_SCENARIOS.length) + 1}
         </span>
         <span className="text-xs font-mono text-emerald-200/70">Card Removal</span>
       </div>
@@ -1845,7 +2730,7 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
       <p className="text-sm sm:text-lg font-semibold text-white text-center">{scenario.prompt}</p>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-        {scenario.options.map((opt) => {
+        {scenario.options.map((opt, i) => {
           let cls = 'bg-slate-950/85 hover:bg-slate-900 border-slate-700 text-white';
           if (result) {
             if (opt === scenario.optimal) cls = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
@@ -1857,8 +2742,9 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
               key={opt}
               disabled={!!result}
               onClick={() => handleSelect(opt)}
-              className={`min-h-[52px] px-4 rounded-xl border text-sm font-bold transition active:scale-95 touch-manipulation text-left ${cls}`}
+              className={`min-h-[52px] px-4 rounded-xl border text-sm font-bold transition active:scale-95 touch-manipulation text-left flex items-center gap-2 ${cls}`}
             >
+              <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
               {opt}
             </button>
           );
@@ -1888,15 +2774,8 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
 }
 
 /* ============================================================================
-   11. MODE 5: HEADS-UP BOT ARENA ("THE GAUNTLET")
+   12. MODE 5: HEADS-UP BOT ARENA ("THE GAUNTLET")
    ============================================================================ */
-
-const BOT_PROFILES = {
-  nit: { name: 'The Nit', vpip: '18%', agg: 'Low', foldRate: 0.55, bluffRate: 0.08, desc: 'Tight, value-heavy. Exploit by over-bluffing.' },
-  station: { name: 'Calling Station', vpip: '68%', agg: 'Passive', foldRate: 0.12, bluffRate: 0.1, desc: 'Rarely folds. Value-bet thinner, cut bluffs.' },
-  lag: { name: 'LAG Maniac', vpip: '58%', agg: 'Extreme', foldRate: 0.3, bluffRate: 0.42, desc: 'Relentless barrels. Bluff-catch wider.' },
-  gto: { name: 'GTO Solver-Lite', vpip: '42%', agg: 'Balanced', foldRate: 0.36, bluffRate: 0.24, desc: 'Equity-aware balanced frequencies.' },
-};
 
 function BotArena({ variant, fourColor, onRecordArenaHand }) {
   const [botKey, setBotKey] = useState('gto');
@@ -1962,13 +2841,13 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
       betSize = Math.min(hand.heroStack, hand.toCall);
       actionLabel = hand.toCall > 0 ? `Call ${betSize}bb` : 'Check';
     } else if (type === '33') {
-      betSize = Math.min(maxBet, Math.max(2, Math.round(hand.pot * 0.33)));
+      betSize = Math.min(maxBet, Math.max(hand.toCall + 2, Math.round(hand.pot * 0.33)));
       actionLabel = `Bet 33% (${betSize}bb)`;
     } else if (type === '66') {
-      betSize = Math.min(maxBet, Math.max(2, Math.round(hand.pot * 0.66)));
+      betSize = Math.min(maxBet, Math.max(hand.toCall + 2, Math.round(hand.pot * 0.66)));
       actionLabel = `Bet 66% (${betSize}bb)`;
     } else if (type === 'pot') {
-      betSize = Math.min(maxBet, Math.max(3, Math.round(hand.pot)));
+      betSize = Math.min(maxBet, Math.max(hand.toCall + 3, Math.round(hand.pot)));
       actionLabel = `Pot (${betSize}bb)`;
     } else if (type === 'jam') {
       betSize = maxBet;
@@ -1981,31 +2860,31 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
 
     const botEval = evaluateHand(hand.variant, hand.botHole, visibleBoard);
     const botStrength = visibleBoard.length === 0 ? Math.random() : botEval.category / 6;
-    const botFolds = betSize > 0 && botStrength < 0.25 && Math.random() < bot.foldRate;
+    const botFolds = betSize > hand.toCall && botStrength < 0.28 && Math.random() < bot.foldRate;
 
     if (botFolds) {
       soundEngine.playCorrect();
-      const wonPot = hand.pot + betSize;
-      setHand({ ...hand, pot: wonPot, heroStack: hand.heroStack - betSize + wonPot, status: 'won', message: `${bot.name} folds! You win ${wonPot}bb.`, replay: newReplay });
+      const wonPot = Number((hand.pot + betSize).toFixed(1));
+      setHand({ ...hand, pot: wonPot, heroStack: Number((hand.heroStack - betSize + wonPot).toFixed(1)), status: 'won', message: `${bot.name} folds! You win ${wonPot}bb.`, replay: newReplay });
       onRecordArenaHand(wonPot - (100 - (hand.heroStack - betSize)));
       return;
     }
 
-    const botCall = Math.min(hand.botStack, betSize);
-    const nextPot = hand.pot + betSize + botCall;
-    const nextHeroStack = hand.heroStack - betSize;
-    const nextBotStack = hand.botStack - botCall;
+    const botCall = Math.min(hand.botStack, Math.max(0, betSize - hand.toCall));
+    const nextPot = Number((hand.pot + betSize + botCall).toFixed(1));
+    const nextHeroStack = Number((hand.heroStack - betSize).toFixed(1));
+    const nextBotStack = Number((hand.botStack - botCall).toFixed(1));
 
     if (hand.street >= 3 || nextHeroStack <= 0 || nextBotStack <= 0) {
       const hEval = evaluateHand(hand.variant, hand.heroHole, hand.fullBoard);
       const bEval = evaluateHand(hand.variant, hand.botHole, hand.fullBoard);
       let status = 'tie', msg = `Split Pot (${hEval.label}).`, net = 0;
       if (hEval.score > bEval.score) {
-        status = 'won'; soundEngine.playCorrect(2); msg = `You WIN ${nextPot}bb! ${hEval.label} > ${bEval.label}.`; net = nextHeroStack + nextPot - 100;
+        status = 'won'; soundEngine.playCorrect(2); msg = `You WIN ${nextPot}bb! ${hEval.label} beats ${bEval.label}.`; net = nextHeroStack + nextPot - 100;
       } else if (bEval.score > hEval.score) {
-        status = 'lost'; soundEngine.playError(); msg = `${bot.name} wins ${nextPot}bb (${bEval.label} > ${hEval.label}).`; net = nextHeroStack - 100;
+        status = 'lost'; soundEngine.playError(); msg = `${bot.name} wins ${nextPot}bb (${bEval.label} beats ${hEval.label}).`; net = nextHeroStack - 100;
       }
-      setHand({ ...hand, street: 4, pot: nextPot, heroStack: status === 'won' ? nextHeroStack + nextPot : nextHeroStack, botStack: nextBotStack, status, message: msg, replay: newReplay });
+      setHand({ ...hand, street: 4, pot: nextPot, heroStack: status === 'won' ? Number((nextHeroStack + nextPot).toFixed(1)) : nextHeroStack, botStack: nextBotStack, status, message: msg, replay: newReplay });
       onRecordArenaHand(net);
       return;
     }
@@ -2014,7 +2893,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
     const botLeads = Math.random() < bot.bluffRate + (botStrength > 0.35 ? 0.35 : 0);
     const botLeadAmt = botLeads ? Math.min(nextBotStack, Math.max(2, Math.round(nextPot * 0.5))) : 0;
     setHand({
-      ...hand, street: nextStreet, pot: nextPot + botLeadAmt, heroStack: nextHeroStack, botStack: nextBotStack - botLeadAmt, toCall: botLeadAmt,
+      ...hand, street: nextStreet, pot: Number((nextPot + botLeadAmt).toFixed(1)), heroStack: nextHeroStack, botStack: Number((nextBotStack - botLeadAmt).toFixed(1)), toCall: botLeadAmt,
       message: botLeadAmt > 0 ? `${bot.name} bets ${botLeadAmt}bb on the ${streetNames[nextStreet]}.` : `${bot.name} checks the ${streetNames[nextStreet]}.`,
       replay: newReplay,
     });
@@ -2026,12 +2905,15 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
     <div className="space-y-3">
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1">
-          {Object.entries(BOT_PROFILES).map(([k, p]) => (
+          {Object.values(BOT_PROFILES).map((p) => (
             <button
-              key={k}
-              onClick={() => setBotKey(k)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${botKey === k ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-400'}`}
+              key={p.key}
+              onClick={() => setBotKey(p.key)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition ${
+                botKey === p.key ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-400 hover:text-white'
+              }`}
             >
+              <ArchetypeIcon styleKey={p.key} className="w-3.5 h-3.5" />
               {p.name}
             </button>
           ))}
@@ -2040,7 +2922,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
           onClick={() => setShowHud((s) => !s)}
           className={`px-2.5 py-1.5 rounded-lg text-xs font-mono border ${showHud ? 'bg-amber-500/15 border-amber-500/40 text-amber-300' : 'bg-slate-900 border-slate-700 text-slate-400'}`}
         >
-          HUD: {showHud ? 'ON' : 'OFF'}
+          Equity HUD: {showHud ? 'ON' : 'OFF'}
         </button>
       </div>
 
@@ -2048,7 +2930,10 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
         {/* Villain */}
         <div className="flex items-center justify-between gap-2 bg-slate-950/65 border border-emerald-900/60 rounded-xl p-2.5">
           <div>
-            <div className="text-xs sm:text-sm font-bold text-white">{bot.name} <span className="font-mono text-[10px] text-emerald-400 ml-1">VPIP {bot.vpip}</span></div>
+            <div className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5">
+              {bot.name}
+              <span className="font-mono text-[10px] text-emerald-400">VPIP {bot.vpip} · FCB {bot.foldToCb}</span>
+            </div>
             <div className="text-[11px] text-slate-400">{bot.desc}</div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -2063,7 +2948,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
         <div className="text-center space-y-2.5">
           <div className="inline-flex items-center gap-2.5 px-3.5 py-1 rounded-full bg-slate-950/80 border border-amber-500/40 font-mono text-xs sm:text-sm tabular-nums">
             <span className="text-amber-400 font-bold">POT: {hand.pot}bb</span>
-            {hand.variant === 'PLO' && <span className="text-emerald-300 border-l border-slate-700 pl-2.5">Max: {maxBet}bb</span>}
+            {hand.variant === 'PLO' && <span className="text-emerald-300 border-l border-slate-700 pl-2.5">PLO Max: {maxBet}bb</span>}
           </div>
           <div className="flex justify-center gap-1 sm:gap-2 min-h-[74px] items-center">
             {visibleBoard.length === 0 ? (
@@ -2090,7 +2975,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
           </div>
         </div>
 
-        {/* Thumb-Friendly Quick-Sizing Action Dock */}
+        {/* Action Dock */}
         {hand.status === 'playing' ? (
           <div className="space-y-2">
             <div className="grid grid-cols-2 gap-2">
@@ -2105,7 +2990,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
               <button onClick={() => act('33')} className="min-h-[46px] rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-slate-950 font-bold text-xs active:scale-95 transition">33%</button>
               <button onClick={() => act('66')} className="min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs active:scale-95 transition">66%</button>
               <button onClick={() => act('pot')} className="min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs active:scale-95 transition">POT</button>
-              <button onClick={() => act('jam')} className="min-h-[46px] rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-xs active:scale-95 transition">{hand.variant === 'PLO' ? 'MAX' : 'ALL-IN'}</button>
+              <button onClick={() => act('jam')} className="min-h-[46px] rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-xs active:scale-95 transition">{hand.variant === 'PLO' ? 'MAX POT' : 'ALL-IN'}</button>
             </div>
           </div>
         ) : (
@@ -2119,7 +3004,11 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
             <div className="space-y-1.5">
               {hand.replay.map((r, i) => (
                 <div key={i} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-900/80 px-2.5 py-2 rounded-lg border border-slate-800">
-                  <div><span className="font-mono text-slate-400 mr-2">{r.street}</span><strong className="text-white">{r.action}</strong></div>
+                  <div>
+                    <span className="font-mono text-slate-400 mr-2">{r.street}</span>
+                    <strong className="text-white">{r.action}</strong>
+                    <span className="text-slate-400 ml-2 hidden sm:inline">— {r.advice}</span>
+                  </div>
                   <span className={`font-mono font-bold ${r.evDelta === 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {r.evDelta === 0 ? '0.00bb' : `${r.evDelta.toFixed(2)}bb`}
                   </span>
@@ -2134,7 +3023,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
 }
 
 /* ============================================================================
-   12. MODE 6: DAILY "SPOT OF THE DAY"
+   13. MODE 6: DAILY "SPOT OF THE DAY"
    ============================================================================ */
 
 function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
@@ -2144,9 +3033,9 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
   const gauntlet = useMemo(() => {
     const rng = mulberry32(hashString(`felt-labs-daily-${today}`));
     return [
-      { type: 'postflop', data: generatePostflopSpot('NLH', rng) },
+      { type: 'postflop', data: generatePostflopSpot('NLH', rng, { villainStyle: 'gto' }) },
       { type: 'math', data: generateMathQuestion('PLOPot', rng) },
-      { type: 'postflop', data: generatePostflopSpot('PLO', rng) },
+      { type: 'postflop', data: generatePostflopSpot('PLO', rng, { villainStyle: 'lag' }) },
       { type: 'math', data: generateMathQuestion('PotOdds', rng) },
       { type: 'blocker', data: BLOCKER_SCENARIOS[Math.floor(rng() * BLOCKER_SCENARIOS.length)] },
     ];
@@ -2170,7 +3059,7 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
 
     const nextResults = [...results, { evLoss, isOptimal }];
     setResults(nextResults);
-    onRecordDecision({ skillKey: 'postflop', evLoss, leakCategory: 'NLH Preflop RFI', mode: 'daily' });
+    onRecordDecision({ skillKey: 'postflop', evLoss, leakCategory: 'IP Postflop C-Betting', mode: 'daily' });
     if (nextResults.length === 5) onCompleteDaily(today, nextResults);
     else setStep((s) => s + 1);
   };
@@ -2223,15 +3112,20 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
         <div className="space-y-4">
           <div className="text-xs font-mono text-emerald-400 uppercase">Hand {step + 1} / 5</div>
           {current.type === 'postflop' && (
-            <div className="space-y-4">
+            <div className="space-y-3">
+              <div className="text-xs font-mono text-amber-200 bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-center">
+                {current.data.currentStreetAction}
+              </div>
               <div className="flex flex-wrap justify-center gap-4 bg-slate-900/80 p-3 rounded-xl border border-slate-800">
                 <div className="flex gap-1">{current.data.heroHole.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="sm" />)}</div>
                 <div className="flex gap-1">{current.data.board.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="sm" />)}</div>
               </div>
-              <p className="text-sm text-slate-200 text-center">{current.data.street} ({current.data.textures.join(', ')}) • Pot {current.data.pot}bb • {current.data.handLabel}</p>
+              <p className="text-xs sm:text-sm text-slate-300 text-center">
+                Hero {current.data.heroPos} ({current.data.heroIsIP ? 'IP' : 'OOP'}) · {current.data.handLabel} · Pot {current.data.pot}bb
+              </p>
               <div className="grid grid-cols-2 gap-2.5">
                 {current.data.actions.map((a) => (
-                  <button key={a} onClick={() => submitAnswer(a)} className="min-h-[52px] rounded-xl bg-slate-900 hover:bg-emerald-500 hover:text-slate-950 border border-slate-700 font-bold text-sm transition active:scale-95">
+                  <button key={a} onClick={() => submitAnswer(a)} className="min-h-[52px] px-2 rounded-xl bg-slate-900 hover:bg-emerald-500 hover:text-slate-950 border border-slate-700 font-bold text-xs sm:text-sm transition active:scale-95">
                     {a}
                   </button>
                 ))}
@@ -2274,10 +3168,10 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
 }
 
 /* ============================================================================
-   13. MODE 7: SPACED REPETITION LEAK QUEUE (SRS "FIX MY LEAKS")
+   14. SPACED REPETITION LEAK QUEUE (SRS "FIX MY LEAKS")
    ============================================================================ */
 
-function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
+function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
   const now = Date.now();
   const dueItems = useMemo(() => srsQueue.filter((item) => item.nextDue <= now), [srsQueue, now]);
   const [feedback, setFeedback] = useState(null);
@@ -2285,24 +3179,26 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
 
   if (!current) {
     return (
-      <div className="bg-[#111827] border border-slate-800 rounded-2xl p-8 text-center space-y-4">
-        <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mx-auto text-emerald-400">
-          <Repeat className="w-7 h-7" />
+      <div className="bg-[#111827] border border-slate-800 rounded-2xl p-7 text-center space-y-4">
+        <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mx-auto text-emerald-400">
+          <Repeat className="w-6 h-6" />
         </div>
-        <h2 className="text-xl font-bold text-white">SRS Leak Queue Clear!</h2>
-        <p className="text-sm text-slate-400 max-w-md mx-auto">
-          Any mistake with EV loss ≥ 0.35bb in Preflop Dojo, Postflop Lab, or Blocker Detective is automatically queued here using Leitner spaced repetition.
+        <h3 className="text-lg font-bold text-white">SRS Leak Queue Clear!</h3>
+        <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
+          Mistakes with EV loss ≥ 0.30bb in Preflop Dojo, Postflop Lab, or Blocker Detective are automatically queued here for spaced-repetition mastery.
         </p>
-        <div className="text-xs font-mono text-slate-500">Total cards tracked: {srsQueue.length}</div>
-        <button onClick={onGoPractice} className="min-h-[48px] px-6 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm">
-          Grind Preflop Dojo
-        </button>
+        <div className="text-xs font-mono text-slate-500">Tracked leak cards: {srsQueue.length}</div>
+        {onClose && (
+          <button onClick={onClose} className="min-h-[44px] px-5 rounded-xl bg-slate-800 text-slate-200 font-bold text-xs">
+            Back to Analytics Overview
+          </button>
+        )}
       </div>
     );
   }
 
   const p = current.payload;
-  const options = current.type === 'preflop' ? p.options : current.type === 'postflop' ? p.actions : p.options;
+  const options = current.type === 'postflop' ? p.actions : p.options;
   const optimal = p.optimal;
 
   const answer = (choice) => {
@@ -2319,15 +3215,28 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
   };
 
   return (
-    <div className="bg-[#111827] border border-amber-500/30 rounded-2xl p-4 sm:p-6 space-y-5">
-      <div className="flex items-center justify-between">
+    <div className="bg-[#111827] border border-amber-500/35 rounded-2xl p-4 sm:p-6 space-y-4">
+      <div className="flex items-center justify-between gap-2">
         <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
-          SRS BOX {current.box}/4 • {dueItems.length} DUE
+          SRS BOX {current.box}/4 · {dueItems.length} DUE
         </span>
-        <span className="text-xs font-mono text-slate-400 uppercase">{current.variant} • {current.type}</span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-mono text-slate-400 uppercase">{current.variant} · {current.type}</span>
+          {onClose && (
+            <button onClick={onClose} className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex flex-wrap justify-center gap-4 bg-slate-900/80 p-4 rounded-xl border border-slate-800">
+      {current.type === 'postflop' && p.currentStreetAction && (
+        <div className="bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-xs font-mono text-amber-200 text-center">
+          {p.currentStreetAction}
+        </div>
+      )}
+
+      <div className="flex flex-wrap justify-center gap-4 bg-slate-900/80 p-3.5 rounded-xl border border-slate-800">
         {current.type === 'preflop' && (
           <div className="flex gap-2">{p.cards.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="md" />)}</div>
         )}
@@ -2347,9 +3256,9 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
 
       <p className="text-sm sm:text-base font-semibold text-white text-center">
         {current.type === 'preflop'
-          ? `Hero in ${p.pos} (${p.scenario || 'Open'} ${p.stackDepth || ''}). Fix this previous -${current.evLoss}bb leak:`
+          ? `Hero in ${p.pos} (${p.scenario || 'Open'} ${p.stackDepth || ''}). Fix this -${current.evLoss}bb leak:`
           : current.type === 'postflop'
-          ? `${p.street} (${p.textures.join(', ')}) • Pot ${p.pot}bb • ${p.handLabel}. Optimal sizing?`
+          ? `Hero ${p.heroPos} (${p.heroIsIP ? 'IP' : 'OOP'}) vs ${p.villainPos} (${p.profile?.name || 'GTO'}) · ${p.handLabel}. Best play?`
           : p.prompt}
       </p>
 
@@ -2362,7 +3271,7 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
             else cls = 'bg-slate-900/40 text-slate-500 border-slate-800';
           }
           return (
-            <button key={opt} disabled={!!feedback} onClick={() => answer(opt)} className={`min-h-[52px] px-3 rounded-xl border text-sm font-bold transition active:scale-95 ${cls}`}>
+            <button key={opt} disabled={!!feedback} onClick={() => answer(opt)} className={`min-h-[52px] px-3 rounded-xl border text-xs sm:text-sm font-bold transition active:scale-95 ${cls}`}>
               {opt}
             </button>
           );
@@ -2385,21 +3294,28 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onGoPractice }) {
 }
 
 /* ============================================================================
-   14. MODE 8: ANALYTICS HUB
+   15. MODE 7: ANALYTICS HUB (ELO, RADAR, SRS LEAK QUEUE, LEAK FINDER, BACKUP)
    ============================================================================ */
 
-function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress }) {
+function AnalyticsHub({ progress, fourColor, onDrillLeak, onResolveSRS, onImportProgress, onResetProgress }) {
+  const [showSRSDrill, setShowSRSDrill] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [importMsg, setImportMsg] = useState('');
   const fileRef = useRef(null);
   const rank = getRankTier(progress.pokerIQ);
+
+  const dueSRSCount = useMemo(() => {
+    const now = Date.now();
+    return progress.srsQueue.filter((x) => x.nextDue <= now).length;
+  }, [progress.srsQueue]);
 
   const accuracy = progress.totalDecisions > 0 ? Math.round((progress.optimalDecisions / progress.totalDecisions) * 100) : 0;
 
   const rankedLeaks = useMemo(() => {
     return Object.entries(progress.leaks)
       .map(([name, d]) => ({
-        name, ...d,
+        name,
+        ...d,
         bbPer100: d.hands > 0 ? Number(((d.evLoss / d.hands) * 100).toFixed(1)) : 0,
       }))
       .sort((a, b) => b.bbPer100 - a.bbPer100);
@@ -2410,7 +3326,7 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `felt-labs-v2-${getUTCDateString()}.json`;
+    a.download = `felt-labs-v21-${getUTCDateString()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2432,6 +3348,17 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
     reader.readAsText(file);
   };
 
+  if (showSRSDrill) {
+    return (
+      <SRSLeakQueue
+        srsQueue={progress.srsQueue}
+        fourColor={fourColor}
+        onResolveSRS={onResolveSRS}
+        onClose={() => setShowSRSDrill(false)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* Rank & Daily Goal Banner */}
@@ -2439,7 +3366,7 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
         <div className="flex items-center gap-3">
           <DailyGoalRing count={progress.dailyHandsCount} goal={progress.dailyGoal} />
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-lg font-mono font-bold text-white tabular-nums">IQ {progress.pokerIQ}</span>
               <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${rank.bg} ${rank.color}`}>
                 {rank.name}
@@ -2452,6 +3379,34 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
           <span className="text-emerald-400 font-bold">{accuracy}% Acc</span>
           <span className="text-amber-400 font-bold">-{progress.totalDecisions > 0 ? (progress.totalEvLoss / progress.totalDecisions).toFixed(2) : '0.00'}bb/spot</span>
         </div>
+      </div>
+
+      {/* Spaced Repetition (SRS) Leak Queue Callout */}
+      <div className="bg-[#111827] border border-amber-500/35 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+            <Repeat className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="text-sm font-bold text-white flex items-center gap-2">
+              Spaced Repetition (SRS) Leak Queue
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[11px]">
+                {dueSRSCount} Due
+              </span>
+            </div>
+            <div className="text-xs text-slate-400">
+              {dueSRSCount > 0
+                ? 'Re-drill your exact past mistakes until mastered across 4 Leitner boxes.'
+                : `All caught up! (${progress.srsQueue.length} cards tracked in memory)`}
+            </div>
+          </div>
+        </div>
+        <button
+          onClick={() => setShowSRSDrill(true)}
+          className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition shrink-0"
+        >
+          <Repeat className="w-3.5 h-3.5" /> {dueSRSCount > 0 ? `Review ${dueSRSCount} Leaks` : 'Open SRS Queue'}
+        </button>
       </div>
 
       {/* Radar + Sparkline */}
@@ -2482,12 +3437,12 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
           <AlertTriangle className="w-4 h-4 text-amber-400" /> Automated Leak Finder
         </h3>
         <div className="divide-y divide-slate-800/80">
-          {rankedLeaks.slice(0, 5).map((leak) => (
+          {rankedLeaks.slice(0, 6).map((leak) => (
             <div key={leak.name} className="py-2.5 flex items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold text-white">{leak.name}</div>
                 <div className="text-xs font-mono text-slate-400">
-                  {leak.hands} spots • <span className={leak.bbPer100 > 30 ? 'text-rose-400' : 'text-amber-400'}>-{leak.bbPer100} bb/100</span>
+                  {leak.hands} spots · <span className={leak.bbPer100 > 30 ? 'text-rose-400' : 'text-amber-400'}>-{leak.bbPer100} bb/100</span>
                 </div>
               </div>
               <button
@@ -2505,10 +3460,10 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <button onClick={handleExport} className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-            <Download className="w-3.5 h-3.5" /> Export
+            <Download className="w-3.5 h-3.5" /> Export JSON
           </button>
           <button onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-            <Upload className="w-3.5 h-3.5" /> Import
+            <Upload className="w-3.5 h-3.5" /> Import JSON
           </button>
           <input ref={fileRef} type="file" accept=".json" onChange={handleImport} className="hidden" />
           {importMsg && <span className="text-xs text-emerald-400 font-mono">{importMsg}</span>}
@@ -2529,11 +3484,11 @@ function AnalyticsHub({ progress, onDrillLeak, onImportProgress, onResetProgress
 }
 
 /* ============================================================================
-   15. MAIN APP SHELL (DESKTOP HEADER + MOBILE STICKY BOTTOM NAV & SHEET)
+   16. MAIN APP SHELL (DESKTOP TOP NAV + MOBILE STICKY BOTTOM NAV & SHEET)
    ============================================================================ */
 
 export default function App() {
-  const [mode, setMode] = useState('preflop');
+  const [mode, setMode] = useState('postflop'); // Start on upgraded Postflop Lab
   const [variant, setVariant] = useState('NLH');
   const [fourColor, setFourColor] = useState(true);
   const [soundOn, setSoundOn] = useState(true);
@@ -2542,7 +3497,7 @@ export default function App() {
 
   const [progress, setProgress] = useState(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('felt_labs_progress_v2');
       if (raw) {
         const parsed = JSON.parse(raw);
         const today = getUTCDateString();
@@ -2574,6 +3529,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [tiltBreathSec]);
 
+  // Global keyboard shortcut: V toggles NLH / PLO
   useEffect(() => {
     const onKey = (e) => {
       if (e.target.tagName === 'INPUT') return;
@@ -2623,7 +3579,7 @@ export default function App() {
         totalEvLoss: Number((prev.totalEvLoss + evLoss).toFixed(2)),
         lastWasMistake: !isOptimal,
         consecutiveOptimal: isOptimal ? prev.consecutiveOptimal + 1 : 0,
-        consecutiveBlunders: isBlunder ? prev.consecutiveBlunders + 1 : isOptimal ? 0 : prev.consecutiveBlunders,
+        consecutiveMistakes: isOptimal ? 0 : (prev.consecutiveMistakes || 0) + 1,
         dailyHandsDate: today,
         dailyHandsCount: prev.dailyHandsDate === today ? prev.dailyHandsCount + 1 : 1,
         skills: nextSkills,
@@ -2649,7 +3605,7 @@ export default function App() {
           if (item.id !== id) return item;
           if (!isCorrect) return { ...item, box: 1, nextDue: Date.now() + 5000 };
           const nextBox = item.box + 1;
-          if (nextBox > 4) return null; // Mastered!
+          if (nextBox > 4) return null;
           return { ...item, box: nextBox, nextDue: Date.now() + intervals[nextBox] };
         })
         .filter(Boolean),
@@ -2676,12 +3632,11 @@ export default function App() {
   const allModes = [
     { id: 'preflop', label: 'Preflop Dojo', icon: Layers },
     { id: 'postflop', label: 'Postflop Lab', icon: Target },
-    { id: 'arena', label: 'Bot Arena', icon: Swords },
-    { id: 'srs', label: 'SRS Leaks', icon: Repeat, badge: dueSRSCount },
     { id: 'math', label: 'Math Blitz', icon: Calculator },
     { id: 'blockers', label: 'Blockers', icon: Eye },
+    { id: 'arena', label: 'Bot Arena', icon: Swords },
     { id: 'daily', label: 'Daily Spot', icon: Calendar },
-    { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+    { id: 'analytics', label: 'Analytics Hub', icon: BarChart3, badge: dueSRSCount },
   ];
 
   const selectMode = (id) => {
@@ -2699,9 +3654,9 @@ export default function App() {
             <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center text-slate-950 font-black text-xs shadow-lg shadow-emerald-500/20">
               FL
             </div>
-            <div className="hidden xs:block sm:block">
+            <div>
               <div className="font-black tracking-tight text-white leading-none text-sm sm:text-base">FELT LABS</div>
-              <div className="text-[10px] font-mono text-emerald-400 uppercase tracking-widest">v2.0</div>
+              <div className="text-[10px] font-mono text-emerald-400 uppercase tracking-widest">v2.1</div>
             </div>
           </div>
 
@@ -2710,6 +3665,7 @@ export default function App() {
             <button
               onClick={() => { setVariant((v) => (v === 'NLH' ? 'PLO' : 'NLH')); triggerHaptic(10); }}
               className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[11px] font-mono font-bold touch-manipulation"
+              title="Toggle NLH / PLO (Hotkey: V)"
             >
               <span className={`px-2 py-1 rounded-md transition ${variant === 'NLH' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>NLH</span>
               <span className={`px-2 py-1 rounded-md transition ${variant === 'PLO' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'}`}>PLO</span>
@@ -2719,6 +3675,7 @@ export default function App() {
             <button
               onClick={() => setFourColor((f) => !f)}
               className={`px-2 py-1.5 rounded-lg border text-[11px] font-mono font-semibold ${fourColor ? 'bg-sky-500/15 border-sky-500/40 text-sky-300' : 'bg-slate-900 border-slate-700 text-slate-400'}`}
+              title="Toggle 4-Color Deck"
             >
               {fourColor ? '4C' : '2C'}
             </button>
@@ -2728,15 +3685,16 @@ export default function App() {
               {soundOn ? <Volume2 className="w-4 h-4 text-emerald-400" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
             </button>
 
-            {/* Poker IQ Pill */}
+            {/* Poker IQ & Rank Pill */}
             <button onClick={() => selectMode('analytics')} className={`px-2.5 py-1.5 rounded-lg border font-mono text-xs font-bold flex items-center gap-1.5 tabular-nums ${rank.bg} ${rank.color}`}>
               <Brain className="w-3.5 h-3.5" />
-              {progress.pokerIQ}
+              <span>{progress.pokerIQ}</span>
+              <span className="hidden lg:inline text-[10px] opacity-80">· {rank.name}</span>
             </button>
           </div>
         </div>
 
-        {/* Desktop Mode Tabs */}
+        {/* Desktop Mode Tabs (All 7 Modes) */}
         <div className="hidden md:block max-w-6xl mx-auto px-5 pb-2.5 overflow-x-auto">
           <nav className="flex items-center gap-1.5 min-w-max">
             {allModes.map((item) => {
@@ -2776,12 +3734,12 @@ export default function App() {
           </div>
         )}
 
-        {/* Tilt Guard Banner */}
-        {progress.consecutiveBlunders >= 2 && (
+        {/* Tilt Guard Banner (3+ consecutive mistakes) */}
+        {progress.consecutiveMistakes >= 3 && (
           <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-rose-200">
               <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-              <span><strong>Tilt Guard:</strong> 2+ consecutive blunders detected. Take a 5s breath reset?</span>
+              <span><strong>Tilt Guard:</strong> {progress.consecutiveMistakes} consecutive mistakes detected. Take a 5s breath reset?</span>
             </div>
             {tiltBreathSec > 0 ? (
               <span className="px-3 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-mono text-xs font-bold flex items-center gap-1.5">
@@ -2791,7 +3749,7 @@ export default function App() {
               <button
                 onClick={() => {
                   setTiltBreathSec(5);
-                  setProgress((p) => ({ ...p, consecutiveBlunders: 0 }));
+                  setProgress((p) => ({ ...p, consecutiveMistakes: 0 }));
                 }}
                 className="px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-bold"
               >
@@ -2807,11 +3765,12 @@ export default function App() {
         {mode === 'blockers' && <BlockerDetective fourColor={fourColor} onRecordDecision={handleRecordDecision} onQueueSRS={handleQueueSRS} />}
         {mode === 'arena' && <BotArena variant={variant} fourColor={fourColor} onRecordArenaHand={handleRecordArenaHand} />}
         {mode === 'daily' && <DailySpot fourColor={fourColor} progress={progress} onCompleteDaily={handleCompleteDaily} onRecordDecision={handleRecordDecision} />}
-        {mode === 'srs' && <SRSLeakQueue srsQueue={progress.srsQueue} fourColor={fourColor} onResolveSRS={handleResolveSRS} onGoPractice={() => selectMode('preflop')} />}
         {mode === 'analytics' && (
           <AnalyticsHub
             progress={progress}
-            onDrillLeak={(leak) => { if (leak.variant) setVariant(leak.variant); selectMode(leak.mode || 'preflop'); }}
+            fourColor={fourColor}
+            onDrillLeak={(leak) => { if (leak.variant) setVariant(leak.variant); selectMode(leak.mode || 'postflop'); }}
+            onResolveSRS={handleResolveSRS}
             onImportProgress={(p) => setProgress(p)}
             onResetProgress={() => setProgress(DEFAULT_PROGRESS)}
           />
@@ -2825,11 +3784,11 @@ export default function App() {
             { id: 'preflop', label: 'Dojo', icon: Layers },
             { id: 'postflop', label: 'Postflop', icon: Target },
             { id: 'arena', label: 'Arena', icon: Swords },
-            { id: 'srs', label: 'Leaks', icon: Repeat, badge: dueSRSCount },
+            { id: 'analytics', label: 'Analytics', icon: BarChart3, badge: dueSRSCount },
             { id: 'more', label: 'More', icon: Menu },
           ].map((tab) => {
             const Icon = tab.icon;
-            const active = tab.id === 'more' ? drawerOpen || ['math', 'blockers', 'daily', 'analytics'].includes(mode) : mode === tab.id;
+            const active = tab.id === 'more' ? drawerOpen || ['math', 'blockers', 'daily'].includes(mode) : mode === tab.id;
             return (
               <button
                 key={tab.id}
@@ -2851,32 +3810,31 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Mobile Slide-Up "All Modes" Sheet */}
+      {/* Mobile Slide-Up "More Modes" Sheet */}
       {drawerOpen && (
         <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-black/65 backdrop-blur-sm" onClick={() => setDrawerOpen(false)}>
           <div className="bg-[#111827] border-t border-slate-700 rounded-t-2xl p-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-3" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">All Training Modes</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">More Training Modes</span>
               <button onClick={() => setDrawerOpen(false)} className="p-1.5 rounded-lg bg-slate-800 text-slate-300"><X className="w-4 h-4" /></button>
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5">
               {[
-                { id: 'math', label: 'Math Blitz (60s)', icon: Calculator },
-                { id: 'blockers', label: 'Blocker Detective', icon: Eye },
-                { id: 'daily', label: 'Daily Spot', icon: Calendar },
-                { id: 'analytics', label: 'Analytics Hub', icon: BarChart3 },
+                { id: 'math', label: 'Math Blitz (60s Timed Arcade)', icon: Calculator },
+                { id: 'blockers', label: 'Blocker & Nut-Reading Detective', icon: Eye },
+                { id: 'daily', label: 'Daily Spot Gauntlet', icon: Calendar },
               ].map((m) => {
                 const Icon = m.icon;
                 return (
                   <button
                     key={m.id}
                     onClick={() => selectMode(m.id)}
-                    className={`min-h-[56px] p-3 rounded-xl border flex items-center gap-2.5 text-sm font-bold transition ${
+                    className={`min-h-[54px] px-4 rounded-xl border flex items-center gap-3 text-sm font-bold transition ${
                       mode === m.id ? 'bg-emerald-500 text-slate-950 border-emerald-400' : 'bg-slate-900 border-slate-800 text-slate-200'
                     }`}
                   >
                     <Icon className="w-5 h-5 shrink-0" />
-                    <span className="text-left leading-tight">{m.label}</span>
+                    <span>{m.label}</span>
                   </button>
                 );
               })}
