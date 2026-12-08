@@ -28,7 +28,7 @@ const NLH_SCENARIOS = ['RFI', '3-Bet', 'Cold-Call', 'BB Defense'];
 const SCENARIO_VALID_POSITIONS = {
   RFI: ['UTG', 'HJ', 'CO', 'BTN', 'SB'],
   '3-Bet': ['HJ', 'CO', 'BTN', 'SB', 'BB'],
-  'Cold-Call': ['HJ', 'CO', 'BTN', 'SB', 'BB'],
+  'Cold-Call': ['HJ', 'CO', 'BTN', 'SB'],
   'BB Defense': ['BB'],
 };
 
@@ -151,7 +151,8 @@ const DEFAULT_PROGRESS = {
   },
   leaks: {
     'NLH Preflop RFI': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
-    'SB vs BTN 3-Bet': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
+    'NLH 3-Betting': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
+    'NLH Cold-Call & BB Def': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'NLH' },
     'PLO Hand Selection': { hands: 0, evLoss: 0, mode: 'preflop', variant: 'PLO' },
     'OOP Postflop Defense': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
     'IP Postflop C-Betting': { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' },
@@ -176,11 +177,26 @@ function hydrateProgress(parsed) {
   if (!parsed || typeof parsed !== 'object') return DEFAULT_PROGRESS;
   const today = getUTCDateString();
   const sameDay = parsed.dailyHandsDate === today;
-  const mergedLeaks = { ...DEFAULT_PROGRESS.leaks };
+  const mergedLeaks = Object.fromEntries(
+    Object.entries(DEFAULT_PROGRESS.leaks).map(([k, v]) => [k, { ...v }])
+  );
   if (parsed.leaks && typeof parsed.leaks === 'object') {
     for (const [k, v] of Object.entries(parsed.leaks)) {
-      if (v && typeof v === 'object') {
-        mergedLeaks[k] = { ...(mergedLeaks[k] || { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' }), ...v };
+      if (!v || typeof v !== 'object') continue;
+      if (k === 'SB vs BTN 3-Bet') {
+        mergedLeaks['NLH 3-Betting'] = {
+          ...mergedLeaks['NLH 3-Betting'],
+          hands: mergedLeaks['NLH 3-Betting'].hands + (v.hands || 0),
+          evLoss: Number((mergedLeaks['NLH 3-Betting'].evLoss + (v.evLoss || 0)).toFixed(2)),
+        };
+      } else {
+        const base = mergedLeaks[k] || { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' };
+        mergedLeaks[k] = {
+          ...base,
+          ...v,
+          hands: (k === 'NLH 3-Betting' ? base.hands : 0) + (v.hands || 0),
+          evLoss: Number(((k === 'NLH 3-Betting' ? base.evLoss : 0) + (v.evLoss || 0)).toFixed(2)),
+        };
       }
     }
   }
@@ -947,7 +963,7 @@ function analyzePostflopStrength(variant, heroHole, board, evalRes) {
  * - Strict Hero/Villain positions & IP/OOP order
  * - Preflop + Prior-Street + Current-Street action log synced with pot/SPR
  * - Context-aware legal actions (respecting PLO Pot-Limit max raise cap & stack caps)
- * - GTO Baseline + Archetype-Specific Exploitative Recommendation & Coach's Breakdown
+ * - GTO Baseline (including OOP check-to-PFR discipline) + Exploitative Engine
  */
 function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   const {
@@ -1105,6 +1121,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   const isDry = textures.includes('Dry');
   const isWet = textures.includes('Wet');
   const isBroadway = textures.includes('Broadway');
+  const isOopFlopVsIpPfr = node === 'checked_to' && !heroIsIP && street === 'Flop' && pfr === 'villain';
 
   // Range & Nut Advantage Calculation
   let rangeAdvPct = 50;
@@ -1161,7 +1178,10 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   let gtoAction = actions[0];
   let gtoReason = '';
 
-  if (node === 'checked_to') {
+  if (isOopFlopVsIpPfr) {
+    gtoAction = 'Check';
+    gtoReason = `OOP on the flop vs. the IP preflop aggressor (${villainPos}), GTO checks nearly 100% of range—even with ${strength.detailLabel}—to protect your checking range and set up check-raises.`;
+  } else if (node === 'checked_to') {
     if (strength.tier === 'monster') {
       gtoAction = isDry && street === 'Flop' && heroIsIP ? '33% Pot' : maxActionLabel;
       gtoReason = `Monster hand (${strength.detailLabel}) gives strong nut advantage on ${textures.join(', ')} (SPR ${spr}); ${gtoAction} maximizes EV.`;
@@ -1234,7 +1254,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
 
   if (villainStyle === 'nit') {
     if (node === 'checked_to') {
-      if ((strength.tier === 'air' || strength.tier === 'weakDraw') && !isMonotone && street !== 'River') {
+      if ((strength.tier === 'air' || strength.tier === 'weakDraw') && !isMonotone && street !== 'River' && !isOopFlopVsIpPfr) {
         optimal = '33% Pot';
         exploitNote = `Exploit vs The Nit (68% Fold-to-CB): Auto-profit by stabbing 33% pot with ${strength.detailLabel}—Nits massively over-fold unimproved hands.`;
       } else if (strength.tier === 'monster' && optimal === maxActionLabel) {
@@ -1257,11 +1277,11 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         exploitNote = `Exploit vs Calling Station (24% Fold-to-CB): Never bluff low-equity ${strength.detailLabel} into a player who refuses to fold.`;
       } else if (strength.tier === 'monster') {
         optimal = maxActionLabel;
-        exploitNote = `Exploit vs Calling Station: Size UP to ${maxActionLabel}! Stations call inelastic ranges, so print maximum value.`;
+        exploitNote = `Exploit vs Calling Station: ${isOopFlopVsIpPfr ? 'Donk-lead' : 'Size UP to'} ${maxActionLabel}! Stations check back too often and call inelastic ranges.`;
       } else if (strength.tier === 'strong') {
         optimal = variant === 'PLO' ? '100% Pot' : '66% Pot';
-        exploitNote = `Exploit vs Calling Station: Size UP your value bet (${optimal})—stations happily call larger sizings with worse pairs and weak draws.`;
-      } else if (strength.tier === 'medium') {
+        exploitNote = `Exploit vs Calling Station: ${isOopFlopVsIpPfr ? 'Exploitative value-lead' : 'Size UP your value bet'} (${optimal})—stations happily call larger sizings with worse pairs and weak draws.`;
+      } else if (strength.tier === 'medium' && !isOopFlopVsIpPfr) {
         optimal = '66% Pot';
         exploitNote = `Exploit vs Calling Station: Value-bet thinner (${strength.detailLabel}) for 66% pot instead of checking—they pay off with worse pairs and Ace-high.`;
       }
@@ -1693,7 +1713,14 @@ function EloSparklineSVG({ history }) {
 8. MODE 1: PREFLOP DOJO (DRILL + 13x13 MATRIX + PAINT-THE-RANGE QUIZ)
    ============================================================================ */
 
-function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset }) {
+function getPreflopLeakCategory(variant, scenario) {
+  if (variant === 'PLO') return 'PLO Hand Selection';
+  if (scenario === '3-Bet') return 'NLH 3-Betting';
+  if (scenario === 'Cold-Call' || scenario === 'BB Defense') return 'NLH Cold-Call & BB Def';
+  return 'NLH Preflop RFI';
+}
+
+function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset, onConsumePreset }) {
   const [subMode, setSubMode] = useState('drill'); // 'drill' | 'matrix' | 'paint'
   const [position, setPosition] = useState('CO');
   const [scenario, setScenario] = useState('RFI');
@@ -1714,7 +1741,19 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
     setPosition((p) => (nextValid.includes(p) ? p : nextValid[0]));
     setSubMode('drill');
     setPaintGrade(null);
-  }, [preset]);
+    onConsumePreset?.();
+  }, [preset, onConsumePreset]);
+
+  // Clear drag-paint state even if pointer is released outside the grid
+  useEffect(() => {
+    const clearDrag = () => { dragPaintRef.current = null; };
+    window.addEventListener('pointerup', clearDrag);
+    window.addEventListener('pointercancel', clearDrag);
+    return () => {
+      window.removeEventListener('pointerup', clearDrag);
+      window.removeEventListener('pointercancel', clearDrag);
+    };
+  }, []);
 
   const validPositions = SCENARIO_VALID_POSITIONS[scenario] || POSITIONS;
   const activePosition = validPositions.includes(position) ? position : validPositions[0];
@@ -1795,7 +1834,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
         skillKey: variant === 'PLO' ? 'plo' : 'preflop',
         extraSkillKey: variant === 'PLO' ? 'preflop' : undefined,
         evLoss,
-        leakCategory: variant === 'PLO' ? 'PLO Hand Selection' : scenario === '3-Bet' ? 'SB vs BTN 3-Bet' : 'NLH Preflop RFI',
+        leakCategory: getPreflopLeakCategory(variant, scenario),
         mode: 'preflop',
       });
     },
@@ -1853,10 +1892,6 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
     if (code) applyPaintCell(code, dragPaintRef.current);
   };
 
-  const stopDragPaint = () => {
-    dragPaintRef.current = null;
-  };
-
   const gradePaintedRange = () => {
     let correct = 0;
     let totalTarget = 0;
@@ -1881,7 +1916,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
     onRecordDecision({
       skillKey: 'preflop',
       evLoss: accuracy >= 85 ? 0 : accuracy >= 65 ? 0.5 : 1.3,
-      leakCategory: scenario === '3-Bet' ? 'SB vs BTN 3-Bet' : 'NLH Preflop RFI',
+      leakCategory: getPreflopLeakCategory('NLH', scenario),
       mode: 'preflop',
     });
   };
@@ -2011,13 +2046,10 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
             </div>
           )}
 
-          <div className="bg-[#111827] border border-slate-800 rounded-xl p-2 sm:p-3 overflow-x-auto">
+          <div className="bg-[#111827] border border-slate-800 rounded-xl p-1.5 sm:p-3">
             <div
               onPointerMove={handleGridPointerMove}
-              onPointerUp={stopDragPaint}
-              onPointerCancel={stopDragPaint}
-              onPointerLeave={stopDragPaint}
-              className={`grid gap-[2px] min-w-[416px] ${subMode === 'paint' ? 'touch-none' : ''}`}
+              className={`grid gap-[1.5px] sm:gap-[2px] w-full max-w-[680px] mx-auto ${subMode === 'paint' ? 'touch-none' : ''}`}
               style={{ gridTemplateColumns: 'repeat(13, minmax(0, 1fr))' }}
             >
               {RANK_DESC.map((_, r) =>
@@ -2052,7 +2084,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
                       data-code={code}
                       onPointerDown={subMode === 'paint' ? (e) => handleCellPointerDown(code, e) : undefined}
                       onClick={subMode === 'matrix' ? () => setSelectedCoords({ r, c }) : undefined}
-                      className={`aspect-square rounded-[2px] sm:rounded text-[10px] sm:text-[11px] font-mono font-bold flex items-center justify-center transition touch-manipulation select-none active:scale-90 ${bg} ${
+                      className={`aspect-square rounded-[2px] sm:rounded text-[8px] xs:text-[9px] sm:text-[11px] font-mono font-bold leading-none flex items-center justify-center transition touch-manipulation select-none active:scale-90 ${bg} ${
                         selectedCell?.code === code && subMode === 'matrix' ? 'ring-2 ring-white z-10' : ''
                       }`}
                     >
@@ -2202,7 +2234,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
 9. MODE 2: UPGRADED v2.1 POSTFLOP LAB (CONFIG, ACTION LOG & EXPLOITS)
    ============================================================================ */
 
-function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS, preset }) {
+function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS, preset, onConsumePreset }) {
   const [configOpen, setConfigOpen] = useState(true);
   const [heroPosSetting, setHeroPosSetting] = useState('Random');
   const [villainPosSetting, setVillainPosSetting] = useState('Random');
@@ -2215,7 +2247,8 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
     if (preset.heroPosSetting) setHeroPosSetting(preset.heroPosSetting);
     if (preset.villainPosSetting) setVillainPosSetting(preset.villainPosSetting);
     if (preset.villainStyle) setVillainStyle(preset.villainStyle);
-  }, [preset]);
+    onConsumePreset?.();
+  }, [preset, onConsumePreset]);
 
   const labConfig = useMemo(
     () => ({ heroPosSetting, villainPosSetting, villainStyle, streetSetting, nodeSetting }),
@@ -2716,21 +2749,23 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS, preset 
 10. MODE 3: MATH BLITZ (60s TIMED ARCADE)
    ============================================================================ */
 
-function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision, preset }) {
+function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision, preset, onConsumePreset }) {
   const [category, setCategory] = useState('Mixed');
   const [active, setActive] = useState(false);
   const [timeLeft, setTimeLeft] = useState(60);
   const [score, setScore] = useState(0);
   const [streak, setStreak] = useState(0);
-  const [roundStats, setRoundStats] = useState({ correct: 0, total: 0 });
+  const [roundStats, setRoundStats] = useState({ correct: 0, total: 0, ploCorrect: 0, ploTotal: 0, nlhCorrect: 0, nlhTotal: 0 });
   const [question, setQuestion] = useState(() => generateMathQuestion('Mixed'));
   const [feedback, setFeedback] = useState(null);
 
   const multiplier = Math.min(5, 1 + Math.floor(streak / 3));
 
   useEffect(() => {
-    if (!active && preset?.mathCategory) setCategory(preset.mathCategory);
-  }, [preset, active]);
+    if (!preset?.mathCategory || active) return;
+    setCategory(preset.mathCategory);
+    onConsumePreset?.();
+  }, [preset, active, onConsumePreset]);
 
   // Pause countdown while reviewing a missed formula
   useEffect(() => {
@@ -2746,25 +2781,37 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision, 
       setActive(false);
       if (score > highScore) onUpdateHighScore(score);
       if (roundStats.total > 0) {
-        const acc = roundStats.correct / roundStats.total;
-        const evLoss = acc >= 0.8 ? 0 : acc >= 0.5 ? 0.6 : 1.3;
+        const toEvLoss = (c, tot) => {
+          const acc = c / Math.max(1, tot);
+          return acc >= 0.8 ? 0 : acc >= 0.5 ? 0.6 : 1.3;
+        };
+        const overallEvLoss = toEvLoss(roundStats.correct, roundStats.total);
+        const hasPlo = roundStats.ploTotal > 0;
+        const hasNlh = roundStats.nlhTotal > 0;
+        const primaryLeak = hasPlo && !hasNlh ? 'PLO Pot-Limit Math' : 'Pot Odds & MDF';
+        const extraLeak =
+          hasPlo && hasNlh
+            ? { category: 'PLO Pot-Limit Math', evLoss: toEvLoss(roundStats.ploCorrect, roundStats.ploTotal) }
+            : undefined;
+
         onRecordDecision({
           skillKey: 'math',
-          extraSkillKey: category === 'PLOPot' ? 'plo' : undefined,
-          evLoss,
-          leakCategory: category === 'PLOPot' ? 'PLO Pot-Limit Math' : 'Pot Odds & MDF',
+          extraSkillKey: hasPlo ? 'plo' : undefined,
+          evLoss: hasNlh ? toEvLoss(roundStats.nlhCorrect, roundStats.nlhTotal) : overallEvLoss,
+          leakCategory: primaryLeak,
+          extraLeak,
           mode: 'math',
         });
       }
     }
-  }, [active, timeLeft, score, highScore, roundStats, category, onUpdateHighScore, onRecordDecision]);
+  }, [active, timeLeft, score, highScore, roundStats, onUpdateHighScore, onRecordDecision]);
 
   const startBlitz = () => {
     soundEngine.playChip();
     triggerHaptic(15);
     setScore(0);
     setStreak(0);
-    setRoundStats({ correct: 0, total: 0 });
+    setRoundStats({ correct: 0, total: 0, ploCorrect: 0, ploTotal: 0, nlhCorrect: 0, nlhTotal: 0 });
     setTimeLeft(60);
     setFeedback(null);
     setQuestion(generateMathQuestion(category));
@@ -2774,18 +2821,31 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision, 
   const handleOption = useCallback(
     (opt) => {
       if (!active || feedback) return;
+      const isPloQ = question.leakCategory === 'PLO Pot-Limit Math';
       if (opt === question.correct) {
         soundEngine.playCorrect(streak + 1);
         triggerHaptic(15);
         setScore((s) => s + 100 * multiplier);
         setStreak((st) => st + 1);
-        setRoundStats((r) => ({ correct: r.correct + 1, total: r.total + 1 }));
+        setRoundStats((r) => ({
+          correct: r.correct + 1,
+          total: r.total + 1,
+          ploCorrect: r.ploCorrect + (isPloQ ? 1 : 0),
+          ploTotal: r.ploTotal + (isPloQ ? 1 : 0),
+          nlhCorrect: r.nlhCorrect + (isPloQ ? 0 : 1),
+          nlhTotal: r.nlhTotal + (isPloQ ? 0 : 1),
+        }));
         setQuestion(generateMathQuestion(category));
       } else {
         soundEngine.playError();
         triggerHaptic([35, 25, 35]);
         setStreak(0);
-        setRoundStats((r) => ({ ...r, total: r.total + 1 }));
+        setRoundStats((r) => ({
+          ...r,
+          total: r.total + 1,
+          ploTotal: r.ploTotal + (isPloQ ? 1 : 0),
+          nlhTotal: r.nlhTotal + (isPloQ ? 0 : 1),
+        }));
         setFeedback({ picked: opt, correct: question.correct, formula: question.formula });
       }
     },
@@ -2930,10 +2990,21 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision, 
 11. MODE 4: BLOCKER & NUT-READING DETECTIVE
    ============================================================================ */
 
-function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
+function BlockerDetective({ variant, fourColor, onRecordDecision, onQueueSRS }) {
+  const filtered = useMemo(() => {
+    const matches = BLOCKER_SCENARIOS.filter((s) => s.variant === variant);
+    return matches.length > 0 ? matches : BLOCKER_SCENARIOS;
+  }, [variant]);
+
   const [idx, setIdx] = useState(0);
   const [result, setResult] = useState(null);
-  const scenario = BLOCKER_SCENARIOS[idx % BLOCKER_SCENARIOS.length];
+
+  useEffect(() => {
+    setIdx(0);
+    setResult(null);
+  }, [variant]);
+
+  const scenario = filtered[idx % filtered.length];
 
   const handleSelect = useCallback(
     (opt) => {
@@ -2960,9 +3031,9 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
 
   const nextPuzzle = useCallback(() => {
     soundEngine.playCard();
-    setIdx((i) => (i + 1) % BLOCKER_SCENARIOS.length);
+    setIdx((i) => (i + 1) % filtered.length);
     setResult(null);
-  }, []);
+  }, [filtered.length]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -2983,7 +3054,7 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
     <div className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-7 shadow-2xl space-y-5">
       <div className="flex items-center justify-between">
         <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold">
-          {scenario.variant} · BLOCKER #{(idx % BLOCKER_SCENARIOS.length) + 1}
+          {scenario.variant} · BLOCKER #{(idx % filtered.length) + 1}/{filtered.length}
         </span>
         <span className="text-xs font-mono text-emerald-200/70">Card Removal</span>
       </div>
@@ -3057,8 +3128,31 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
 12. MODE 5: HEADS-UP BOT ARENA ("THE GAUNTLET")
    ============================================================================ */
 
-function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
+function getBotHandStrength(variant, hole, board) {
+  if (board.length === 0) {
+    if (variant === 'PLO') return analyzePLOHand(hole, 'BB').score / 100;
+    const r1 = RANK_DESC.indexOf(hole[0].rank);
+    const r2 = RANK_DESC.indexOf(hole[1].rank);
+    return scoreNLHCanonical(Math.min(r1, r2), Math.max(r1, r2), hole[0].suit === hole[1].suit) / 100;
+  }
+  const evalRes = evaluateHand(variant, hole, board);
+  const { tier } = analyzePostflopStrength(variant, hole, board, evalRes);
+  return (
+    {
+      monster: 0.95,
+      strong: 0.78,
+      strongDraw: 0.65,
+      medium: 0.50,
+      weakPair: 0.34,
+      weakDraw: 0.30,
+      air: 0.12,
+    }[tier] ?? 0.25
+  );
+}
+
+function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLockChange }) {
   const [botKey, setBotKey] = useState('gto');
+  const [queuedBotKey, setQueuedBotKey] = useState(null);
   const [showHud, setShowHud] = useState(true);
   const [equity, setEquity] = useState(null);
   const [hand, setHand] = useState(null);
@@ -3066,28 +3160,62 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
 
   const r1 = (n) => Math.round(n * 10) / 10;
 
-  const dealHand = useCallback(() => {
-    soundEngine.playCard();
-    setEquity(null);
-    const deck = shuffleDeck(createDeck());
-    const n = variant === 'PLO' ? 4 : 2;
-    setHand({
-      variant,
-      street: 0,
-      heroHole: deck.slice(0, n),
-      botHole: deck.slice(n, n * 2),
-      fullBoard: deck.slice(n * 2, n * 2 + 5),
-      pot: 3,
-      heroStack: 99,
-      botStack: 98,
-      toCall: 1,
-      status: 'playing',
-      message: `Preflop: Blinds 1bb/2bb. ${bot.name} posts 2bb.`,
-      replay: [],
-    });
-  }, [variant, bot.name]);
+  const dealHand = useCallback(
+    (overrideBotKey = null) => {
+      const targetKey = overrideBotKey || botKey;
+      const targetBot = BOT_PROFILES[targetKey];
+      soundEngine.playCard();
+      setEquity(null);
+      const deck = shuffleDeck(createDeck());
+      const n = variant === 'PLO' ? 4 : 2;
+      setHand({
+        variant,
+        street: 0,
+        heroHole: deck.slice(0, n),
+        botHole: deck.slice(n, n * 2),
+        fullBoard: deck.slice(n * 2, n * 2 + 5),
+        pot: 3,
+        heroStack: 99,
+        botStack: 98,
+        toCall: 1,
+        status: 'playing',
+        message: `Preflop: Blinds 1bb/2bb. ${targetBot.name} posts 2bb.`,
+        replay: [],
+      });
+    },
+    [variant, botKey]
+  );
 
-  useEffect(() => { dealHand(); }, [dealHand]);
+  useEffect(() => {
+    dealHand();
+  }, [dealHand]);
+
+  const isHandInProgress = Boolean(hand && hand.status === 'playing' && hand.replay.length > 0);
+
+  useEffect(() => {
+    onHandLockChange?.(isHandInProgress);
+    return () => onHandLockChange?.(false);
+  }, [isHandInProgress, onHandLockChange]);
+
+  const handleSelectBot = (nextKey) => {
+    if (nextKey === botKey && !queuedBotKey) return;
+    if (isHandInProgress) {
+      setQueuedBotKey(nextKey === botKey ? null : nextKey);
+    } else {
+      setQueuedBotKey(null);
+      setBotKey(nextKey);
+    }
+  };
+
+  const handleNextHand = () => {
+    if (queuedBotKey && queuedBotKey !== botKey) {
+      const next = queuedBotKey;
+      setQueuedBotKey(null);
+      setBotKey(next);
+    } else {
+      dealHand();
+    }
+  };
 
   // Always compute equity in background so EV replay stays accurate even if HUD is hidden
   useEffect(() => {
@@ -3126,7 +3254,23 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
 
   const canRaise = hand ? maxBet > hand.toCall : false;
 
-  const act = (type) => {
+  // Deduplicated raise/bet sizing buttons with exact bb labels
+  const betOptions = useMemo(() => {
+    if (!hand || !canRaise) return [];
+    const minRaise = r1(Math.min(maxBet, hand.toCall > 0 ? (hand.street === 0 ? hand.toCall + 2 : hand.toCall * 2) : 2));
+    const potAfterCall = hand.pot + hand.toCall;
+    const candidates = [
+      { type: '33', tag: '33%', amt: r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.33)))), cls: 'bg-emerald-600/90 hover:bg-emerald-500 text-slate-950' },
+      { type: '66', tag: '66%', amt: r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.66)))), cls: 'bg-emerald-500 hover:bg-emerald-400 text-slate-950' },
+      { type: 'pot', tag: 'POT', amt: r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall)))), cls: 'bg-amber-500 hover:bg-amber-400 text-slate-950' },
+      { type: 'jam', tag: hand.variant === 'PLO' ? 'MAX POT' : 'ALL-IN', amt: maxBet, cls: 'bg-rose-500 hover:bg-rose-400 text-white' },
+    ];
+    const deduped = new Map();
+    candidates.forEach((c) => deduped.set(c.amt, c));
+    return [...deduped.values()];
+  }, [hand, canRaise, maxBet]);
+
+  const act = (type, explicitAmt = null) => {
     if (!hand || hand.status !== 'playing') return;
     const streetNames = ['Preflop', 'Flop', 'Turn', 'River'];
     const stName = streetNames[hand.street];
@@ -3145,26 +3289,18 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
 
     soundEngine.playChip();
     triggerHaptic(14);
-    const minRaise = r1(Math.min(maxBet, hand.toCall > 0 ? (hand.street === 0 ? hand.toCall + 2 : hand.toCall * 2) : 2));
-    const potAfterCall = hand.pot + hand.toCall;
 
     let betSize = 0;
     let actionLabel = 'Check/Call';
     if (type === 'call') {
       betSize = r1(Math.min(hand.heroStack, hand.toCall));
       actionLabel = hand.toCall > 0 ? `Call ${betSize}bb` : 'Check';
-    } else if (type === '33') {
-      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.33))));
-      actionLabel = hand.toCall > 0 ? `Raise (${betSize}bb)` : `Bet 33% (${betSize}bb)`;
-    } else if (type === '66') {
-      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.66))));
-      actionLabel = hand.toCall > 0 ? `Raise 66% (${betSize}bb)` : `Bet 66% (${betSize}bb)`;
-    } else if (type === 'pot') {
-      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall))));
-      actionLabel = `Pot (${betSize}bb)`;
-    } else if (type === 'jam') {
-      betSize = maxBet;
-      actionLabel = hand.variant === 'PLO' ? `Max Pot (${betSize}bb)` : `All-In (${betSize}bb)`;
+    } else {
+      betSize = explicitAmt ?? maxBet;
+      if (type === '33') actionLabel = hand.toCall > 0 ? `Raise (${betSize}bb)` : `Bet 33% (${betSize}bb)`;
+      else if (type === '66') actionLabel = hand.toCall > 0 ? `Raise 66% (${betSize}bb)` : `Bet 66% (${betSize}bb)`;
+      else if (type === 'pot') actionLabel = `Pot (${betSize}bb)`;
+      else actionLabel = hand.variant === 'PLO' ? `Max Pot (${betSize}bb)` : `All-In (${betSize}bb)`;
     }
 
     const evDelta =
@@ -3185,9 +3321,9 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
         : `Over-sized with ${equity}% equity.`;
     const newReplay = [...hand.replay, { street: stName, action: actionLabel, evDelta, advice }];
 
-    const botEval = evaluateHand(hand.variant, hand.botHole, visibleBoard);
-    const botStrength = visibleBoard.length === 0 ? Math.random() : botEval.category / 6;
-    const botFolds = betSize > hand.toCall && botStrength < 0.28 && Math.random() < bot.foldRate;
+    const botStrength = getBotHandStrength(hand.variant, hand.botHole, visibleBoard);
+    const foldThreshold = betSize >= hand.pot * 0.75 ? 0.44 : 0.34;
+    const botFolds = betSize > hand.toCall && botStrength < foldThreshold && Math.random() < bot.foldRate;
 
     if (botFolds) {
       soundEngine.playCorrect();
@@ -3254,11 +3390,13 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
         : nextStreet === 2
         ? hand.fullBoard.slice(0, 4)
         : hand.fullBoard;
-    const nextBotEval = evaluateHand(hand.variant, hand.botHole, nextBoard);
-    const nextBotStrength = nextBotEval.category / 6;
+    const nextBotStrength = getBotHandStrength(hand.variant, hand.botHole, nextBoard);
 
-    const botLeads = Math.random() < bot.bluffRate + (nextBotStrength > 0.35 ? 0.35 : 0);
-    const rawLead = Math.max(2, Math.round(nextPot * 0.5));
+    const baseLeadProb = nextBotStrength >= 0.72 ? 0.76 : nextBotStrength >= 0.48 ? 0.34 : bot.bluffRate;
+    const styleMod = bot.key === 'lag' ? 0.14 : bot.key === 'station' ? -0.10 : 0;
+    const botLeads = Math.random() < Math.max(0.05, Math.min(0.92, baseLeadProb + styleMod));
+    const leadFrac = nextBotStrength >= 0.72 ? 0.66 : 0.5;
+    const rawLead = Math.max(2, Math.round(nextPot * leadFrac));
     const maxBotLead = hand.variant === 'PLO'
       ? Math.min(nextBotStack, nextHeroStack, nextPot)
       : Math.min(nextBotStack, nextHeroStack);
@@ -3281,22 +3419,40 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
 
   if (!hand) return null;
 
+  const betGridCols =
+    betOptions.length <= 1
+      ? 'grid-cols-1'
+      : betOptions.length === 2
+      ? 'grid-cols-2'
+      : betOptions.length === 3
+      ? 'grid-cols-3'
+      : 'grid-cols-2 sm:grid-cols-4';
+
   return (
     <div className="space-y-3">
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-1">
-          {Object.values(BOT_PROFILES).map((p) => (
-            <button
-              key={p.key}
-              onClick={() => setBotKey(p.key)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition ${
-                botKey === p.key ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-400 hover:text-white'
-              }`}
-            >
-              <ArchetypeIcon styleKey={p.key} className="w-3.5 h-3.5" />
-              {p.name}
-            </button>
-          ))}
+        <div className="flex flex-wrap gap-1 items-center">
+          {Object.values(BOT_PROFILES).map((p) => {
+            const isCurrent = botKey === p.key;
+            const isQueued = queuedBotKey === p.key;
+            return (
+              <button
+                key={p.key}
+                onClick={() => handleSelectBot(p.key)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition ${
+                  isCurrent
+                    ? 'bg-emerald-500 text-slate-950'
+                    : isQueued
+                    ? 'bg-amber-500/20 border border-amber-400/50 text-amber-300'
+                    : 'bg-slate-900 text-slate-400 hover:text-white'
+                }`}
+              >
+                <ArchetypeIcon styleKey={p.key} className="w-3.5 h-3.5" />
+                {p.name}
+                {isQueued && <span className="text-[10px] font-mono opacity-80">(Next)</span>}
+              </button>
+            );
+          })}
         </div>
         <div className="flex items-center gap-1.5">
           <span className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-300 tabular-nums">
@@ -3375,18 +3531,25 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand }) {
                 {hand.toCall > 0 ? `Call ${Math.min(hand.heroStack, hand.toCall)}bb` : 'Check'}
               </button>
             </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              <button disabled={!canRaise} onClick={() => act('33')} className="min-h-[46px] rounded-xl bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">33%</button>
-              <button disabled={!canRaise} onClick={() => act('66')} className="min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">66%</button>
-              <button disabled={!canRaise} onClick={() => act('pot')} className="min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">POT</button>
-              <button disabled={!canRaise} onClick={() => act('jam')} className="min-h-[46px] rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-bold text-xs active:scale-95 transition">{hand.variant === 'PLO' ? 'MAX POT' : 'ALL-IN'}</button>
-            </div>
+            {betOptions.length > 0 && (
+              <div className={`grid ${betGridCols} gap-1.5`}>
+                {betOptions.map((opt) => (
+                  <button
+                    key={opt.type}
+                    onClick={() => act(opt.type, opt.amt)}
+                    className={`min-h-[46px] px-2 rounded-xl font-bold text-xs active:scale-95 transition tabular-nums ${opt.cls}`}
+                  >
+                    {opt.tag} · {opt.amt}bb
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ) : (
           <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase text-emerald-400">EV Leak Replay</span>
-              <button onClick={dealHand} className="min-h-[40px] px-4 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1">
+              <button onClick={handleNextHand} className="min-h-[40px] px-4 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1">
                 Next Hand <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -3452,57 +3615,76 @@ function DailySpot({ fourColor, progress, onSaveDailyStep, onCompleteDaily, onRe
   const isFinished = results.length >= 5 && !lastFeedback;
   const current = gauntlet[step];
 
-  const submitAnswer = (choice) => {
-    if (isFinished || lastFeedback || !current) return;
-    let evLoss = 0;
-    let isOptimal = false;
-    let skillKey = 'postflop';
-    let extraSkillKey;
-    let leakCategory = 'IP Postflop C-Betting';
-    let optimal = '';
-    let reason = '';
+  const submitAnswer = useCallback(
+    (choice) => {
+      if (isFinished || lastFeedback || !current) return;
+      let evLoss = 0;
+      let isOptimal = false;
+      let skillKey = 'postflop';
+      let extraSkillKey;
+      let leakCategory = 'IP Postflop C-Betting';
+      let optimal = '';
+      let reason = '';
 
-    if (current.type === 'postflop') {
-      evLoss = current.data.evLossMap[choice] ?? 1.2;
-      optimal = current.data.optimal;
-      reason = current.data.reason;
-      isOptimal = choice === optimal;
-      skillKey = 'postflop';
-      extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
-      leakCategory = current.data.leakCategory;
-    } else if (current.type === 'math') {
-      optimal = current.data.correct;
-      reason = `Formula: ${current.data.formula}`;
-      isOptimal = choice === optimal;
-      evLoss = isOptimal ? 0 : 1.0;
-      skillKey = 'math';
-      extraSkillKey = current.data.leakCategory === 'PLO Pot-Limit Math' ? 'plo' : undefined;
-      leakCategory = current.data.leakCategory;
-    } else {
-      optimal = current.data.optimal;
-      reason = current.data.reason;
-      isOptimal = choice === optimal;
-      evLoss = isOptimal ? 0 : 1.5;
-      skillKey = 'blockers';
-      extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
-      leakCategory = 'River Bluff-Catching';
-    }
+      if (current.type === 'postflop') {
+        evLoss = current.data.evLossMap[choice] ?? 1.2;
+        optimal = current.data.optimal;
+        reason = current.data.reason;
+        isOptimal = choice === optimal;
+        skillKey = 'postflop';
+        extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
+        leakCategory = current.data.leakCategory;
+      } else if (current.type === 'math') {
+        optimal = current.data.correct;
+        reason = `Formula: ${current.data.formula}`;
+        isOptimal = choice === optimal;
+        evLoss = isOptimal ? 0 : 1.0;
+        skillKey = 'math';
+        extraSkillKey = current.data.leakCategory === 'PLO Pot-Limit Math' ? 'plo' : undefined;
+        leakCategory = current.data.leakCategory;
+      } else {
+        optimal = current.data.optimal;
+        reason = current.data.reason;
+        isOptimal = choice === optimal;
+        evLoss = isOptimal ? 0 : 1.5;
+        skillKey = 'blockers';
+        extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
+        leakCategory = 'River Bluff-Catching';
+      }
 
-    if (isOptimal) { soundEngine.playCorrect(); triggerHaptic(18); }
-    else { soundEngine.playError(); triggerHaptic([30, 25, 30]); }
+      if (isOptimal) { soundEngine.playCorrect(); triggerHaptic(18); }
+      else { soundEngine.playError(); triggerHaptic([30, 25, 30]); }
 
-    const nextResults = [...results, { evLoss, isOptimal }];
-    setResults(nextResults);
-    setLastFeedback({ choice, optimal, isOptimal, evLoss, reason });
-    onRecordDecision({ skillKey, extraSkillKey, evLoss, leakCategory, mode: 'daily' });
-    if (nextResults.length === 5) onCompleteDaily(today, nextResults);
-    else onSaveDailyStep(today, nextResults);
-  };
+      const nextResults = [...results, { evLoss, isOptimal }];
+      setResults(nextResults);
+      setLastFeedback({ choice, optimal, isOptimal, evLoss, reason });
+      onRecordDecision({ skillKey, extraSkillKey, evLoss, leakCategory, mode: 'daily' });
+      if (nextResults.length === 5) onCompleteDaily(today, nextResults);
+      else onSaveDailyStep(today, nextResults);
+    },
+    [isFinished, lastFeedback, current, results, today, onRecordDecision, onCompleteDaily, onSaveDailyStep]
+  );
 
-  const advanceHand = () => {
+  const advanceHand = useCallback(() => {
     setLastFeedback(null);
     setStep(results.length);
-  };
+  }, [results.length]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (isFinished || !current || isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'Space' && lastFeedback) {
+        e.preventDefault();
+        advanceHand();
+      } else if (!lastFeedback && ['1', '2', '3', '4'].includes(e.key)) {
+        const opts = current.type === 'postflop' ? current.data.actions : current.data.options;
+        const picked = opts[Number(e.key) - 1];
+        if (picked) submitAnswer(picked);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFinished, current, lastFeedback, advanceHand, submitAnswer]);
 
   const copyScorecard = async () => {
     const squares = results.map((r) => (r.evLoss === 0 ? '🟩' : r.evLoss <= 0.8 ? '🟨' : '🟥')).join('');
@@ -3574,8 +3756,9 @@ function DailySpot({ fourColor, progress, onSaveDailyStep, onCompleteDaily, onRe
                 Hero {current.data.heroPos} ({current.data.heroIsIP ? 'IP' : 'OOP'}) · {current.data.handLabel} · Pot {current.data.pot}bb
               </p>
               <div className={`grid gap-2.5 ${current.data.actions.length === 3 ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
-                {current.data.actions.map((a) => (
-                  <button key={a} disabled={!!lastFeedback} onClick={() => submitAnswer(a)} className={`min-h-[52px] px-2 rounded-xl border font-bold text-xs sm:text-sm transition active:scale-95 ${optionBtnClass(a)}`}>
+                {current.data.actions.map((a, i) => (
+                  <button key={a} disabled={!!lastFeedback} onClick={() => submitAnswer(a)} className={`min-h-[52px] px-2 rounded-xl border font-bold text-xs sm:text-sm transition active:scale-95 flex items-center justify-center gap-1.5 ${optionBtnClass(a)}`}>
+                    <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
                     {a}
                   </button>
                 ))}
@@ -3586,8 +3769,9 @@ function DailySpot({ fourColor, progress, onSaveDailyStep, onCompleteDaily, onRe
             <div className="space-y-4">
               <p className="text-base font-semibold text-white text-center">{current.data.prompt}</p>
               <div className="grid grid-cols-2 gap-2.5">
-                {current.data.options.map((o) => (
-                  <button key={o} disabled={!!lastFeedback} onClick={() => submitAnswer(o)} className={`min-h-[54px] rounded-xl border font-mono font-bold text-base transition active:scale-95 ${optionBtnClass(o)}`}>
+                {current.data.options.map((o, i) => (
+                  <button key={o} disabled={!!lastFeedback} onClick={() => submitAnswer(o)} className={`min-h-[54px] rounded-xl border font-mono font-bold text-base transition active:scale-95 flex items-center justify-center gap-1.5 ${optionBtnClass(o)}`}>
+                    <span className="hidden sm:inline text-xs opacity-60">[{i + 1}]</span>
                     {o}
                   </button>
                 ))}
@@ -3603,8 +3787,9 @@ function DailySpot({ fourColor, progress, onSaveDailyStep, onCompleteDaily, onRe
               </div>
               <p className="text-sm font-semibold text-white text-center">{current.data.prompt}</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {current.data.options.map((o) => (
-                  <button key={o} disabled={!!lastFeedback} onClick={() => submitAnswer(o)} className={`min-h-[52px] px-4 rounded-xl border font-bold text-sm transition active:scale-95 ${optionBtnClass(o)}`}>
+                {current.data.options.map((o, i) => (
+                  <button key={o} disabled={!!lastFeedback} onClick={() => submitAnswer(o)} className={`min-h-[52px] px-4 rounded-xl border font-bold text-sm transition active:scale-95 flex items-center gap-2 ${optionBtnClass(o)}`}>
+                    <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
                     {o}
                   </button>
                 ))}
@@ -3643,6 +3828,43 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
     setFeedback(null);
   }, [current?.id]);
 
+  const p = current?.payload;
+  const options = current ? (current.type === 'postflop' ? p.actions : p.options) : [];
+  const optimal = p?.optimal;
+
+  const answer = useCallback(
+    (choice) => {
+      if (!current || feedback) return;
+      const isCorrect = choice === optimal;
+      if (isCorrect) { soundEngine.playCorrect(2); triggerHaptic(20); }
+      else { soundEngine.playError(); triggerHaptic([35, 25, 35]); }
+      setFeedback({ choice, isCorrect, optimal, reason: p.reason });
+    },
+    [current, feedback, optimal, p]
+  );
+
+  const advance = useCallback(() => {
+    if (!current || !feedback) return;
+    const wasCorrect = feedback.isCorrect;
+    setFeedback(null);
+    onResolveSRS(current.id, wasCorrect);
+  }, [current, feedback, onResolveSRS]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!current || isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'Space' && feedback) {
+        e.preventDefault();
+        advance();
+      } else if (!feedback && ['1', '2', '3', '4'].includes(e.key)) {
+        const picked = options[Number(e.key) - 1];
+        if (picked) answer(picked);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [current, feedback, options, answer, advance]);
+
   if (!current) {
     return (
       <div className="bg-[#111827] border border-slate-800 rounded-2xl p-7 text-center space-y-4">
@@ -3662,24 +3884,6 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
       </div>
     );
   }
-
-  const p = current.payload;
-  const options = current.type === 'postflop' ? p.actions : p.options;
-  const optimal = p.optimal;
-
-  const answer = (choice) => {
-    if (feedback) return;
-    const isCorrect = choice === optimal;
-    if (isCorrect) { soundEngine.playCorrect(2); triggerHaptic(20); }
-    else { soundEngine.playError(); triggerHaptic([35, 25, 35]); }
-    setFeedback({ choice, isCorrect, optimal, reason: p.reason });
-  };
-
-  const advance = () => {
-    const wasCorrect = feedback.isCorrect;
-    setFeedback(null);
-    onResolveSRS(current.id, wasCorrect);
-  };
 
   return (
     <div className="bg-[#111827] border border-amber-500/35 rounded-2xl p-4 sm:p-6 space-y-4">
@@ -3730,7 +3934,7 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
       </p>
 
       <div className={`grid gap-2.5 ${options.length === 3 ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
-        {options.map((opt) => {
+        {options.map((opt, i) => {
           let cls = 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white';
           if (feedback) {
             if (opt === optimal) cls = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
@@ -3738,7 +3942,8 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
             else cls = 'bg-slate-900/40 text-slate-500 border-slate-800';
           }
           return (
-            <button key={opt} disabled={!!feedback} onClick={() => answer(opt)} className={`min-h-[52px] px-3 rounded-xl border text-xs sm:text-sm font-bold transition active:scale-95 ${cls}`}>
+            <button key={opt} disabled={!!feedback} onClick={() => answer(opt)} className={`min-h-[52px] px-3 rounded-xl border text-xs sm:text-sm font-bold transition active:scale-95 flex items-center justify-center gap-1.5 ${cls}`}>
+              <span className="hidden sm:inline font-mono text-[11px] opacity-60">[{i + 1}]</span>
               {opt}
             </button>
           );
@@ -3970,6 +4175,7 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [tiltBreathSec, setTiltBreathSec] = useState(0);
   const [drillPreset, setDrillPreset] = useState(null);
+  const [arenaLocked, setArenaLocked] = useState(false);
 
   const [progress, setProgress] = useState(() => {
     try {
@@ -3992,20 +4198,25 @@ export default function App() {
     return () => clearTimeout(t);
   }, [tiltBreathSec]);
 
-  // Global keyboard shortcut: V toggles NLH / PLO (disabled in Bot Arena to prevent wiping active hands)
+  const variantRelevant = ['preflop', 'postflop', 'blockers', 'arena'].includes(mode);
+  const variantDisabled = !variantRelevant || (mode === 'arena' && arenaLocked);
+
+  // Global keyboard shortcut: V toggles NLH / PLO (disabled when irrelevant or mid-Arena hand)
   useEffect(() => {
     const onKey = (e) => {
-      if (mode === 'arena' || isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (variantDisabled || isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.toLowerCase() === 'v') setVariant((v) => (v === 'NLH' ? 'PLO' : 'NLH'));
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode]);
+  }, [variantDisabled]);
 
   const dueSRSCount = progress.srsQueue.filter((x) => x.nextDue <= Date.now()).length;
   const rank = getRankTier(progress.pokerIQ);
 
-  const handleRecordDecision = useCallback(({ skillKey, extraSkillKey, evLoss, leakCategory, mode: m }) => {
+  const consumePreset = useCallback(() => setDrillPreset(null), []);
+
+  const handleRecordDecision = useCallback(({ skillKey, extraSkillKey, evLoss, leakCategory, extraLeak, mode: m }) => {
     setProgress((prev) => {
       const isOptimal = evLoss === 0;
       const isBlunder = evLoss > 1.25;
@@ -4030,6 +4241,13 @@ export default function App() {
           ...nextLeaks[leakCategory],
           hands: nextLeaks[leakCategory].hands + 1,
           evLoss: Number((nextLeaks[leakCategory].evLoss + evLoss).toFixed(2)),
+        };
+      }
+      if (extraLeak?.category && nextLeaks[extraLeak.category]) {
+        nextLeaks[extraLeak.category] = {
+          ...nextLeaks[extraLeak.category],
+          hands: nextLeaks[extraLeak.category].hands + 1,
+          evLoss: Number((nextLeaks[extraLeak.category].evLoss + extraLeak.evLoss).toFixed(2)),
         };
       }
 
@@ -4171,9 +4389,16 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2">
             {/* NLH / PLO Toggle */}
             <button
+              disabled={variantDisabled}
               onClick={() => { setVariant((v) => (v === 'NLH' ? 'PLO' : 'NLH')); triggerHaptic(10); }}
-              className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[11px] font-mono font-bold touch-manipulation"
-              title="Toggle NLH / PLO (Hotkey: V)"
+              className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[11px] font-mono font-bold touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed"
+              title={
+                mode === 'arena' && arenaLocked
+                  ? 'Finish current hand to switch NLH / PLO'
+                  : !variantRelevant
+                  ? 'Mode includes both NLH & PLO'
+                  : 'Toggle NLH / PLO (Hotkey: V)'
+              }
             >
               <span className={`px-2 py-1 rounded-md transition ${variant === 'NLH' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>NLH</span>
               <span className={`px-2 py-1 rounded-md transition ${variant === 'PLO' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'}`}>PLO</span>
@@ -4277,6 +4502,7 @@ export default function App() {
             variant={variant}
             fourColor={fourColor}
             preset={drillPreset}
+            onConsumePreset={consumePreset}
             onRecordDecision={handleRecordDecision}
             onQueueSRS={handleQueueSRS}
           />
@@ -4286,6 +4512,7 @@ export default function App() {
             variant={variant}
             fourColor={fourColor}
             preset={drillPreset}
+            onConsumePreset={consumePreset}
             onRecordDecision={handleRecordDecision}
             onQueueSRS={handleQueueSRS}
           />
@@ -4294,6 +4521,7 @@ export default function App() {
           <MathBlitz
             fourColor={fourColor}
             preset={drillPreset}
+            onConsumePreset={consumePreset}
             highScore={progress.mathHighScore}
             onUpdateHighScore={(s) => setProgress((p) => ({ ...p, mathHighScore: s }))}
             onRecordDecision={handleRecordDecision}
@@ -4301,6 +4529,7 @@ export default function App() {
         )}
         {mode === 'blockers' && (
           <BlockerDetective
+            variant={variant}
             fourColor={fourColor}
             onRecordDecision={handleRecordDecision}
             onQueueSRS={handleQueueSRS}
@@ -4312,6 +4541,7 @@ export default function App() {
             fourColor={fourColor}
             arenaStats={progress.arenaStats}
             onRecordArenaHand={handleRecordArenaHand}
+            onHandLockChange={setArenaLocked}
           />
         )}
         {mode === 'daily' && (
@@ -4330,7 +4560,8 @@ export default function App() {
             onDrillLeak={(leak) => {
               const presetMap = {
                 'NLH Preflop RFI': { scenario: 'RFI' },
-                'SB vs BTN 3-Bet': { scenario: '3-Bet' },
+                'NLH 3-Betting': { scenario: '3-Bet' },
+                'NLH Cold-Call & BB Def': { scenario: 'BB Defense' },
                 'OOP Postflop Defense': { heroPosSetting: 'BB', villainPosSetting: 'BTN', villainStyle: 'gto' },
                 'IP Postflop C-Betting': { heroPosSetting: 'BTN', villainPosSetting: 'BB', villainStyle: 'gto' },
                 'Exploitative Postflop': { villainStyle: 'lag' },
