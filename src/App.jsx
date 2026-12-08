@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 
 /* ============================================================================
-   1. CONSTANTS, POSITIONS, ARCHETYPES & DEFAULT STATE
+1. CONSTANTS, POSITIONS, ARCHETYPES & DEFAULT STATE
    ============================================================================ */
 
 const RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'];
@@ -24,6 +24,13 @@ const POSTFLOP_ORDER = ['SB', 'BB', 'UTG', 'HJ', 'CO', 'BTN'];
 const POSITIONS = PREFLOP_ORDER;
 const STACK_DEPTHS = ['20bb', '40bb', '100bb'];
 const NLH_SCENARIOS = ['RFI', '3-Bet', 'Cold-Call', 'BB Defense'];
+
+const SCENARIO_VALID_POSITIONS = {
+  RFI: ['UTG', 'HJ', 'CO', 'BTN', 'SB'],
+  '3-Bet': ['HJ', 'CO', 'BTN', 'SB', 'BB'],
+  'Cold-Call': ['HJ', 'CO', 'BTN', 'SB', 'BB'],
+  'BB Defense': ['BB'],
+};
 
 const HAND_CATEGORIES = [
   'High Card',
@@ -104,6 +111,16 @@ function getUTCDateString() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function getYesterdayUTCDateString(todayStr) {
+  const d = new Date(`${todayStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+function isEditableTarget(target) {
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName);
+}
+
 function getRankTier(elo) {
   if (elo >= 1850) return { name: 'GTO Endboss', color: 'text-amber-300', bg: 'bg-amber-500/20 border-amber-400/40' };
   if (elo >= 1600) return { name: 'High Roller', color: 'text-emerald-300', bg: 'bg-emerald-500/20 border-emerald-400/40' };
@@ -154,8 +171,44 @@ const DEFAULT_PROGRESS = {
   arenaStats: { handsPlayed: 0, netBB: 0 },
 };
 
+function hydrateProgress(parsed) {
+  if (!parsed || typeof parsed !== 'object') return DEFAULT_PROGRESS;
+  const today = getUTCDateString();
+  const sameDay = parsed.dailyHandsDate === today;
+  const mergedLeaks = { ...DEFAULT_PROGRESS.leaks };
+  if (parsed.leaks && typeof parsed.leaks === 'object') {
+    for (const [k, v] of Object.entries(parsed.leaks)) {
+      if (v && typeof v === 'object') {
+        mergedLeaks[k] = { ...(mergedLeaks[k] || { hands: 0, evLoss: 0, mode: 'postflop', variant: 'NLH' }), ...v };
+      }
+    }
+  }
+  const safeHistory =
+    Array.isArray(parsed.eloHistory) && parsed.eloHistory.length > 0
+      ? parsed.eloHistory
+      : [{ ts: Date.now(), elo: typeof parsed.pokerIQ === 'number' ? parsed.pokerIQ : 1200, mode: 'start' }];
+
+  return {
+    ...DEFAULT_PROGRESS,
+    ...parsed,
+    pokerIQ: typeof parsed.pokerIQ === 'number' ? parsed.pokerIQ : DEFAULT_PROGRESS.pokerIQ,
+    dailyHandsDate: today,
+    dailyHandsCount: sameDay ? parsed.dailyHandsCount || 0 : 0,
+    eloHistory: safeHistory,
+    skills: { ...DEFAULT_PROGRESS.skills, ...(parsed.skills || {}) },
+    leaks: mergedLeaks,
+    srsQueue: Array.isArray(parsed.srsQueue) ? parsed.srsQueue : [],
+    daily: {
+      ...DEFAULT_PROGRESS.daily,
+      ...(parsed.daily || {}),
+      completedByDate: { ...(parsed.daily?.completedByDate || {}) },
+    },
+    arenaStats: { ...DEFAULT_PROGRESS.arenaStats, ...(parsed.arenaStats || {}) },
+  };
+}
+
 /* ============================================================================
-   2. HAPTICS & PROCEDURAL WEB AUDIO ENGINE
+2. HAPTICS & PROCEDURAL WEB AUDIO ENGINE
    ============================================================================ */
 
 function triggerHaptic(pattern) {
@@ -277,7 +330,7 @@ class SoundEngine {
 const soundEngine = new SoundEngine();
 
 /* ============================================================================
-   3. CORE POKER ENGINE: DECK, PRNG, STRICT NLH & PLO EVALUATORS, MONTE CARLO
+3. CORE POKER ENGINE: DECK, PRNG, STRICT NLH & PLO EVALUATORS, MONTE CARLO
    ============================================================================ */
 
 function hashString(str) {
@@ -470,13 +523,16 @@ function evaluateHand(variant, hole, board) {
 }
 
 /**
- * Exact PLO Pot-Limit Max Bet Calculator:
- * Max Raise Total = Pot + Trail + (2 * Call Amount) + Player Committed
+ * Exact PLO Pot-Limit Max Additional Chips Hero can wager right now:
+ * potInMiddle = all chips already in pot (prior streets + current street bets/blinds/trail).
+ * callAmount  = additional chips Hero needs to call right now.
+ * Max Additional = callAmount + (potInMiddle + callAmount) = potInMiddle + 2 * callAmount.
+ * Note: When playerCommitted === 0 on the street, Max Additional === Max Total Street Bet
+ *       === preBetPot + trail + 3 * currentBet.
  */
-function calculateMaxPotBet(pot, currentBetToCall, playerCommitted = 0, trail = 0) {
-  const callAmount = Math.max(0, currentBetToCall - playerCommitted);
-  const maxRaiseTotal = pot + trail + 2 * callAmount + playerCommitted;
-  return Math.round(maxRaiseTotal * 10) / 10;
+function calculateMaxPotAdditional(potInMiddle, callAmount = 0) {
+  const call = Math.max(0, callAmount);
+  return Math.round((potInMiddle + 2 * call) * 10) / 10;
 }
 
 /**
@@ -520,7 +576,7 @@ function simulateEquityAsync(variant, heroHole, board, iterations = 600) {
 }
 
 /* ============================================================================
-   4. GTO PREFLOP MATRICES (NLH 169-HAND) & PLO HAND STRUCTURE ANALYZER
+4. GTO PREFLOP MATRICES (NLH 169-HAND) & PLO HAND STRUCTURE ANALYZER
    ============================================================================ */
 
 function getNLHHandCode(r1Idx, r2Idx) {
@@ -549,12 +605,13 @@ function scoreNLHCanonical(r1Desc, r2Desc, suited) {
 function getNLHGTOAction(r1Desc, r2Desc, position, scenario, stackDepth) {
   const suited = r1Desc < r2Desc;
   const isPair = r1Desc === r2Desc;
+  const hiDesc = Math.min(r1Desc, r2Desc);
   const strength = scoreNLHCanonical(r1Desc, r2Desc, suited);
-  const stackMod = stackDepth === '20bb' ? (isPair || r1Desc <= 3 ? 4 : -5) : stackDepth === '40bb' ? 1 : 0;
+  const stackMod = stackDepth === '20bb' ? (isPair || hiDesc <= 3 ? 4 : -5) : stackDepth === '40bb' ? 1 : 0;
   const eff = strength + stackMod;
 
   if (scenario === 'RFI') {
-    const thresholds = { UTG: 69, HJ: 63, CO: 56, BTN: 43, SB: 46, BB: 40 };
+    const thresholds = { UTG: 69, HJ: 63, CO: 56, BTN: 43, SB: 46 };
     const t = thresholds[position] || 56;
     if (eff >= t + 4) {
       return { primary: 'Raise', freqs: { Raise: 100, Call: 0, Fold: 0 }, reason: `Clear value/equity open from ${position} at ${stackDepth}.` };
@@ -582,7 +639,7 @@ function getNLHGTOAction(r1Desc, r2Desc, position, scenario, stackDepth) {
     if (eff >= valueT) {
       return { primary: '3-Bet', freqs: { '3-Bet': 100, Call: 0, Fold: 0 }, reason: `Premium value 3-bet from ${position} for isolation and pot-building.` };
     }
-    if (suited && eff >= bluffLow && eff < valueT - 8 && (r1Desc === 0 || Math.abs(r1Desc - r2Desc) <= 2)) {
+    if (suited && eff >= bluffLow && eff < valueT - 8 && (hiDesc === 0 || Math.abs(r1Desc - r2Desc) <= 2)) {
       return { primary: '3-Bet', freqs: { '3-Bet': 70, Call: 20, Fold: 10 }, reason: `Ideal polarized 3-bet bluff/semi-bluff with blocker value or board coverage.` };
     }
     if (eff >= 66 && position !== 'SB') {
@@ -674,7 +731,7 @@ function analyzePLOHand(cards, position = 'CO') {
 }
 
 /* ============================================================================
-   5. UPGRADED v2.1 POSTFLOP ENGINE (POSITION, PRIOR ACTION, DRAWS & EXPLOITS)
+5. UPGRADED v2.1 POSTFLOP ENGINE (POSITION, PRIOR ACTION, DRAWS & EXPLOITS)
    ============================================================================ */
 
 function analyzeBoardTexture(board) {
@@ -702,12 +759,19 @@ function analyzeBoardTexture(board) {
 }
 
 /**
- * Evaluates exact made-hand tier AND flush/straight draw equity for both NLH and PLO.
+ * Evaluates exact made-hand tier AND flush/straight draw equity for both NLH and PLO,
+ * properly accounting for paired/trips/made boards so Hero isn't over-classified.
  */
 function analyzePostflopStrength(variant, heroHole, board, evalRes) {
+  const bRankCounts = {};
+  board.forEach((c) => { bRankCounts[c.rankIdx] = (bRankCounts[c.rankIdx] || 0) + 1; });
+  const hRankCounts = {};
+  heroHole.forEach((c) => { hRankCounts[c.rankIdx] = (hRankCounts[c.rankIdx] || 0) + 1; });
+
   const boardRanksDesc = [...board].map((c) => c.rankIdx).sort((a, b) => b - a);
   const topBoardRank = boardRanksDesc[0];
   const secondBoardRank = boardRanksDesc[1] ?? -1;
+  const unpairedBoardRanksDesc = [...new Set(board.filter((c) => bRankCounts[c.rankIdx] === 1).map((c) => c.rankIdx))].sort((a, b) => b - a);
   const isRiver = board.length === 5;
 
   // Draw detection (only relevant on Flop & Turn)
@@ -725,31 +789,38 @@ function analyzePostflopStrength(variant, heroHole, board, evalRes) {
     for (const s of SUITS) {
       const bCnt = boardSuits[s] || 0;
       const hCnt = holeSuits[s] || 0;
-      // Strict PLO requires 2 hole cards of that suit + 2 on board; NLH allows 1+3 or 2+2
-      const validFD = variant === 'PLO' ? hCnt >= 2 && bCnt >= 2 && evalRes.category < 5 : hCnt + bCnt === 4 && hCnt >= 1 && evalRes.category < 5;
+      const validFD =
+        variant === 'PLO'
+          ? hCnt >= 2 && bCnt >= 2 && evalRes.category < 5
+          : hCnt + bCnt === 4 && hCnt >= 1 && evalRes.category < 5;
       if (validFD) {
         hasFlushDraw = true;
         if (heroHole.some((c) => c.suit === s && c.rankIdx === 12)) hasNutFlushDraw = true;
       }
     }
 
-    // Check 4-card straight windows (OESD / wrap)
-    const allRankSet = new Set([...heroHole, ...board].map((c) => c.rankIdx));
-    if (allRankSet.has(12)) allRankSet.add(-1); // Wheel ace
+    // 4-card straight window check (requires Hero to contribute at least 1 non-duplicate rank)
     const holeRankSet = new Set(heroHole.map((c) => c.rankIdx));
     const boardRankSet = new Set(board.map((c) => c.rankIdx));
 
     for (let low = -1; low <= 8; low++) {
-      let inWin = 0;
-      let holeInWin = 0;
-      let boardInWin = 0;
+      const hInWin = new Set();
+      const bInWin = new Set();
+      const combined = new Set();
+      let heroAddsNewRank = false;
       for (let r = low; r < low + 5; r++) {
         const mapped = r === -1 ? 12 : r;
-        if (allRankSet.has(r)) inWin++;
-        if (holeRankSet.has(mapped)) holeInWin++;
-        if (boardRankSet.has(mapped)) boardInWin++;
+        const inH = holeRankSet.has(mapped);
+        const inB = boardRankSet.has(mapped);
+        if (inH) hInWin.add(r);
+        if (inB) bInWin.add(r);
+        if (inH || inB) combined.add(r);
+        if (inH && !inB) heroAddsNewRank = true;
       }
-      const validSD = variant === 'PLO' ? inWin >= 4 && holeInWin >= 2 && boardInWin >= 2 : inWin >= 4 && holeInWin >= 1;
+      const validSD =
+        variant === 'PLO'
+          ? combined.size >= 4 && hInWin.size >= 2 && bInWin.size >= 2 && heroAddsNewRank
+          : combined.size >= 4 && hInWin.size >= 1 && heroAddsNewRank;
       if (validSD && evalRes.category < 4) {
         hasStraightDraw = true;
         break;
@@ -762,49 +833,103 @@ function analyzePostflopStrength(variant, heroHole, board, evalRes) {
   }
 
   const isComboDraw = hasFlushDraw && hasStraightDraw;
-  const hasStrongDraw = isComboDraw || hasNutFlushDraw || (hasFlushDraw && evalRes.category >= 1);
   const hasAnyDraw = hasFlushDraw || hasStraightDraw;
+  const isPlayingBoardNLH = variant === 'NLH' && isRiver && evaluate5(board).score === evalRes.score;
 
-  // Made hand tier classification
-  let tier = 'air';
+  // Determine whether Hero actually holds a real made hand above the board
+  let tier = null;
   let detailLabel = evalRes.label;
+  let heroHasRealPairOrBetter = false;
 
-  if (evalRes.category >= 3) {
+  if (isPlayingBoardNLH && evalRes.category >= 4) {
+    tier = 'medium';
+    detailLabel = `Playing the Board (${evalRes.label})`;
+    heroHasRealPairOrBetter = true;
+  } else if (evalRes.category >= 4) {
     tier = 'monster';
+    heroHasRealPairOrBetter = true;
+  } else if (evalRes.category === 3) {
+    const tripRank = evalRes.tiebreakers[0];
+    if ((bRankCounts[tripRank] || 0) >= 3 && (hRankCounts[tripRank] || 0) === 0) {
+      // Board trips only; Hero didn't improve
+      detailLabel = 'Board Trips (High Card)';
+    } else {
+      tier = 'monster';
+      detailLabel = (hRankCounts[tripRank] || 0) >= 2 ? 'Set' : 'Trips';
+      heroHasRealPairOrBetter = true;
+    }
   } else if (evalRes.category === 2) {
-    // Check if board itself is paired (so Hero only holds 1 pair + board pair)
-    const bRankCounts = {};
-    board.forEach((c) => { bRankCounts[c.rankIdx] = (bRankCounts[c.rankIdx] || 0) + 1; });
-    const boardPaired = Object.values(bRankCounts).some((v) => v >= 2);
-    tier = boardPaired ? 'medium' : 'strong';
-    detailLabel = boardPaired ? 'Two Pair (Board Paired)' : 'Two Pair';
+    const hiPair = evalRes.tiebreakers[0];
+    const loPair = evalRes.tiebreakers[1];
+    const heroHasHi = (hRankCounts[hiPair] || 0) >= 1;
+    const heroHasLo = (hRankCounts[loPair] || 0) >= 1;
+    const boardHasHiPair = (bRankCounts[hiPair] || 0) >= 2;
+    const boardHasLoPair = (bRankCounts[loPair] || 0) >= 2;
+
+    if (!heroHasHi && !heroHasLo) {
+      detailLabel = 'Board Two Pair (High Card)';
+    } else if (!boardHasHiPair && !boardHasLoPair) {
+      tier = 'strong';
+      detailLabel = 'Two Pair';
+      heroHasRealPairOrBetter = true;
+    } else {
+      // One pair is on the board, one belongs to Hero
+      const heroPairRank = !boardHasHiPair ? hiPair : loPair;
+      const isPocketPair = (hRankCounts[heroPairRank] || 0) >= 2;
+      if (isPocketPair && heroPairRank > topBoardRank) {
+        tier = 'strong';
+        detailLabel = 'Overpair (Board Paired)';
+      } else if (heroPairRank === unpairedBoardRanksDesc[0] && heroPairRank >= topBoardRank) {
+        tier = 'strong';
+        detailLabel = 'Two Pair (Top Pair + Board Pair)';
+      } else {
+        tier = 'medium';
+        detailLabel = 'Two Pair (Board Paired)';
+      }
+      heroHasRealPairOrBetter = true;
+    }
   } else if (evalRes.category === 1) {
     const pairRank = evalRes.tiebreakers[0];
     const kicker = evalRes.tiebreakers[1] ?? 0;
-    const isPocketPair = heroHole.filter((c) => c.rankIdx === pairRank).length >= 2;
-    if (isPocketPair && pairRank > topBoardRank) {
-      tier = 'strong';
-      detailLabel = 'Overpair';
-    } else if (pairRank === topBoardRank) {
-      tier = kicker >= 9 || variant === 'NLH' && kicker >= 8 ? 'strong' : 'medium';
-      detailLabel = tier === 'strong' ? 'Top Pair (Good Kicker)' : 'Top Pair (Weak Kicker)';
-    } else if (pairRank >= secondBoardRank) {
-      tier = 'medium';
-      detailLabel = 'Second / Middle Pair';
+    const isBoardPairOnly = (bRankCounts[pairRank] || 0) >= 2 && (hRankCounts[pairRank] || 0) === 0;
+
+    if (isBoardPairOnly) {
+      detailLabel = heroHole.some((c) => c.rankIdx === 12) ? 'Ace-High (Board Paired)' : 'High Card (Board Paired)';
     } else {
-      tier = 'weakPair';
-      detailLabel = 'Low / Bottom Pair';
+      heroHasRealPairOrBetter = true;
+      const isPocketPair = (hRankCounts[pairRank] || 0) >= 2;
+      if (isPocketPair && pairRank > topBoardRank) {
+        tier = 'strong';
+        detailLabel = 'Overpair';
+      } else if (pairRank === topBoardRank) {
+        tier = kicker >= 9 || (variant === 'NLH' && kicker >= 8) ? 'strong' : 'medium';
+        detailLabel = tier === 'strong' ? 'Top Pair (Good Kicker)' : 'Top Pair (Weak Kicker)';
+      } else if (pairRank >= secondBoardRank) {
+        tier = 'medium';
+        detailLabel = 'Second / Middle Pair';
+      } else {
+        tier = 'weakPair';
+        detailLabel = 'Low / Bottom Pair';
+      }
     }
-  } else if (hasStrongDraw) {
-    tier = 'strongDraw';
-    detailLabel = isComboDraw ? 'Combo Draw' : 'Nut Flush Draw';
-  } else if (hasAnyDraw) {
-    tier = 'weakDraw';
-    detailLabel = hasFlushDraw ? 'Flush Draw' : 'Straight Draw';
-  } else {
-    tier = 'air';
-    const hasAce = heroHole.some((c) => c.rankIdx === 12);
-    detailLabel = hasAce ? 'Ace-High' : 'Unimproved High Card';
+  }
+
+  const hasStrongDraw = isComboDraw || hasNutFlushDraw || (hasFlushDraw && heroHasRealPairOrBetter);
+
+  if (!tier) {
+    if (hasStrongDraw) {
+      tier = 'strongDraw';
+      detailLabel = isComboDraw ? 'Combo Draw' : 'Nut Flush Draw';
+    } else if (hasAnyDraw) {
+      tier = 'weakDraw';
+      detailLabel = hasFlushDraw ? 'Flush Draw' : 'Straight Draw';
+    } else {
+      tier = 'air';
+      if (evalRes.category === 0) {
+        const hasAce = heroHole.some((c) => c.rankIdx === 12);
+        detailLabel = hasAce ? 'Ace-High' : 'Unimproved High Card';
+      }
+    }
   }
 
   return { tier, detailLabel, drawTags, hasStrongDraw, hasAnyDraw };
@@ -814,7 +939,7 @@ function analyzePostflopStrength(variant, heroHole, board, evalRes) {
  * Generates a fully configured v2.1 Postflop Lab spot with:
  * - Strict Hero/Villain positions & IP/OOP order
  * - Preflop + Prior-Street + Current-Street action log
- * - Context-aware legal actions (respecting PLO Pot-Limit max raise cap)
+ * - Context-aware legal actions (respecting PLO Pot-Limit max raise cap & stack caps)
  * - GTO Baseline + Archetype-Specific Exploitative Recommendation & Coach's Breakdown
  */
 function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
@@ -823,7 +948,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     villainPosSetting = 'Random',
     villainStyle = 'gto',
     streetSetting = 'All',
-    nodeSetting = 'Auto', // 'Auto' | 'checked_to' | 'facing_bet'
+    nodeSetting = 'Auto',
   } = config;
 
   // 1. Resolve Hero & Villain positions (never equal)
@@ -852,7 +977,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     pfr = rng() < 0.78 ? 'hero' : 'villain';
     if (pfr === 'villain') is3BetPot = true;
   } else {
-    // Earlier preflop seat opened; later seat either called or 3-bet
     const heroOpenedFirst = heroPreIdx < villainPreIdx;
     if (rng() < 0.25) {
       is3BetPot = true;
@@ -879,7 +1003,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   const effStack = Math.max(15, Math.round((100 - pot / 2) * 2) / 2);
   const spr = Number((effStack / Math.max(1, pot)).toFixed(1));
 
-  // Preflop narrative
   const preflopSummary = is3BetPot
     ? pfr === 'hero'
       ? `Hero (${heroPos}) 3-bet to 9bb · Villain (${villainPos}) called · Pot ${basePot}bb · 100bb eff`
@@ -888,7 +1011,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     ? `Hero (${heroPos}) opened 2.5bb · Villain (${villainPos}) called · Pot ${basePot}bb · 100bb eff`
     : `Villain (${villainPos}) opened 2.5bb · Hero (${heroPos}) called · Pot ${basePot}bb · 100bb eff`;
 
-  // Decide Node ('checked_to' vs 'facing_bet')
   let node = nodeSetting;
   if (node === 'Auto') {
     const villainBetBias = villainStyle === 'lag' ? 0.68 : villainStyle === 'station' ? 0.34 : villainStyle === 'nit' ? 0.38 : 0.52;
@@ -896,7 +1018,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     node = rng() < Math.max(0.2, Math.min(0.85, villainBetBias + pfrBias)) ? 'facing_bet' : 'checked_to';
   }
 
-  // Generate Previous-Street & Current-Street Explicit Action Timeline
+  // Previous-Street & Current-Street Explicit Action Timeline (strictly consistent)
   const priorSteps = [];
   let villainBetPct = 0;
   let villainBetBB = 0;
@@ -909,12 +1031,10 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
           ? `Flop: Villain (${villainPos}) checked → Hero (${heroPos}) bet 33% → Villain called`
           : `Flop: Villain (${villainPos}) checked → Hero (${heroPos}) checked back`
       );
+    } else if (node === 'checked_to') {
+      priorSteps.push(`Flop: Hero (${heroPos}) checked → Villain (${villainPos}) checked back`);
     } else {
-      priorSteps.push(
-        node === 'checked_to' && pfr === 'villain'
-          ? `Flop: Hero (${heroPos}) checked → Villain (${villainPos}) checked back`
-          : `Flop: Hero (${heroPos}) checked → Villain (${villainPos}) bet 33% → Hero called`
-      );
+      priorSteps.push(`Flop: Hero (${heroPos}) checked → Villain (${villainPos}) bet 33% → Hero called`);
     }
   } else if (street === 'River') {
     if (heroIsIP) {
@@ -931,7 +1051,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   }
 
   if (node === 'facing_bet') {
-    // Choose realistic villain bet sizing skewed by archetype
     const sizePool =
       villainStyle === 'lag'
         ? [50, 66, 75, 100]
@@ -941,27 +1060,27 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         ? [50, 66, 75]
         : [33, 50, 66, 75];
     villainBetPct = sizePool[Math.floor(rng() * sizePool.length)];
-    villainBetBB = Number(((pot * villainBetPct) / 100).toFixed(1));
-    const betVerb = pfr === 'villain' ? (street === 'Flop' ? 'C-Bets' : 'barrels') : 'Donk-Leads';
+    villainBetBB = Number(Math.min(effStack, (pot * villainBetPct) / 100).toFixed(1));
+    villainBetPct = Math.round((villainBetBB / Math.max(1, pot)) * 100);
 
+    let betVerb;
     if (!heroIsIP) {
+      betVerb = pfr === 'villain' ? (street === 'Flop' ? 'C-Bets' : 'barrels') : 'stabs';
       currentStreetAction = `${street}: Hero (${heroPos} · OOP) checks → Villain (${villainPos} · ${profile.name}) ${betVerb} ${villainBetPct}% pot (${villainBetBB}bb). Action on Hero!`;
     } else {
+      betVerb = pfr === 'villain' ? (street === 'Flop' ? 'C-Bets' : 'barrels') : street === 'Flop' ? 'Donk-Leads' : 'leads';
       currentStreetAction = `${street}: Villain (${villainPos} · OOP · ${profile.name}) ${betVerb} ${villainBetPct}% pot (${villainBetBB}bb) into you. Action on Hero (IP)!`;
     }
-  } else {
-    // Checked to Hero OR Hero OOP first to act
-    if (!heroIsIP) {
-      if (street === 'Flop' && pfr === 'hero') {
-        currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act as the preflop aggressor vs Villain (${villainPos} · ${profile.name}).`;
-      } else if (street === 'Flop') {
-        currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act against preflop raiser Villain (${villainPos} · ${profile.name}).`;
-      } else {
-        currentStreetAction = `${street}: Villain (${villainPos} · ${profile.name}) checked back the previous street → Action is on Hero (${heroPos} · OOP) first to act (probe spot).`;
-      }
+  } else if (!heroIsIP) {
+    if (street === 'Flop' && pfr === 'hero') {
+      currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act as the preflop aggressor vs Villain (${villainPos} · ${profile.name}).`;
+    } else if (street === 'Flop') {
+      currentStreetAction = `${street}: Action is on Hero (${heroPos} · OOP) first to act against preflop raiser Villain (${villainPos} · ${profile.name}).`;
     } else {
-      currentStreetAction = `${street}: Villain (${villainPos} · OOP · ${profile.name}) checks to you. Action on Hero (IP)!`;
+      currentStreetAction = `${street}: Villain (${villainPos} · ${profile.name}) checked back the previous street → Action is on Hero (${heroPos} · OOP) first to act (probe spot).`;
     }
+  } else {
+    currentStreetAction = `${street}: Villain (${villainPos} · OOP · ${profile.name}) checks to you. Action on Hero (IP)!`;
   }
 
   // 4. Board Texture & Hand Evaluation
@@ -992,7 +1111,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
   if (heroIsIP) nutAdvPct += 4;
   nutAdvPct = Math.max(22, Math.min(85, nutAdvPct));
 
-  // 5. Build Legal Context-Aware Actions
+  // 5. Build Legal Context-Aware Actions (deduplicated & PLO pot-limit exact)
   let actions = [];
   let raiseActionLabel = '';
   let maxActionLabel = '';
@@ -1003,15 +1122,28 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     maxActionLabel = bigBetLabel;
   } else {
     const callLabel = `Call ${villainBetBB}bb`;
-    const threeX = Number(Math.min(effStack, villainBetBB * 3).toFixed(1));
-    const maxPloRaise = calculateMaxPotBet(pot, villainBetBB, 0, 0);
-    const legalRaise = variant === 'PLO' ? Number(Math.min(effStack, maxPloRaise, threeX).toFixed(1)) : threeX;
-    raiseActionLabel = `${!heroIsIP ? 'Check-Raise' : 'Raise'} ${legalRaise}bb`;
-    maxActionLabel =
-      variant === 'PLO'
-        ? `Pot Raise (${Number(Math.min(effStack, maxPloRaise).toFixed(1))}bb)`
-        : `All-In (${effStack}bb)`;
-    actions = ['Fold', callLabel, raiseActionLabel, maxActionLabel];
+    if (villainBetBB >= effStack) {
+      actions = ['Fold', callLabel];
+      raiseActionLabel = callLabel;
+      maxActionLabel = callLabel;
+    } else {
+      const threeX = Number(Math.min(effStack, villainBetBB * 3).toFixed(1));
+      const maxPloTotal = calculateMaxPotAdditional(pot + villainBetBB, villainBetBB);
+      const maxLegal = variant === 'PLO' ? Number(Math.min(effStack, maxPloTotal).toFixed(1)) : effStack;
+      maxActionLabel =
+        variant === 'PLO'
+          ? `Pot Raise (${maxLegal}bb)`
+          : `All-In (${maxLegal}bb)`;
+
+      if (threeX >= maxLegal * 0.92) {
+        // Avoid duplicate Raise & All-In / Pot Raise sizes
+        raiseActionLabel = maxActionLabel;
+        actions = ['Fold', callLabel, maxActionLabel];
+      } else {
+        raiseActionLabel = `${!heroIsIP ? 'Check-Raise' : 'Raise'} ${threeX}bb`;
+        actions = ['Fold', callLabel, raiseActionLabel, maxActionLabel];
+      }
+    }
   }
 
   // 6. Compute GTO Baseline Action
@@ -1045,7 +1177,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         ? `IP range advantage on a ${textures.join(', ')} board lets you semi-bluff ${strength.detailLabel} profitably for 33% pot.`
         : `Low-equity draw (${strength.detailLabel}) ${heroIsIP ? 'takes a free card IP' : 'checks OOP to avoid getting raised off equity'}.`;
     } else {
-      // air
       if (heroIsIP && pfr === 'hero' && isDry && isBroadway && street === 'Flop') {
         gtoAction = '33% Pot';
         gtoReason = `High-frequency small 33% range C-bet prints EV on dry Broadway flops where the IP preflop aggressor dominates range advantage.`;
@@ -1055,19 +1186,18 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
       }
     }
   } else {
-    // Facing Bet GTO baseline
     const callLabel = actions[1];
     const facingBig = villainBetPct >= 66;
     if (strength.tier === 'monster') {
       gtoAction = facingBig && (isWet || street === 'River') ? maxActionLabel : raiseActionLabel;
       gtoReason = `Holding ${strength.detailLabel} facing a ${villainBetPct}% bet justifies fast-playing with ${gtoAction} to get stacks in.`;
     } else if (strength.tier === 'strong') {
-      gtoAction = !facingBig && isWet && street !== 'River' ? raiseActionLabel : callLabel;
+      gtoAction = !facingBig && isWet && street !== 'River' && raiseActionLabel !== callLabel ? raiseActionLabel : callLabel;
       gtoReason = gtoAction === callLabel
         ? `${strength.detailLabel} comfortably defends as a ${callLabel} against a ${villainBetPct}% sizing while keeping Villain's bluffs in.`
         : `${strength.detailLabel} can raise a small ${villainBetPct}% bet for value and protection on a wet board.`;
     } else if (strength.tier === 'strongDraw') {
-      gtoAction = !facingBig && street === 'Flop' ? raiseActionLabel : callLabel;
+      gtoAction = !facingBig && street === 'Flop' && raiseActionLabel !== callLabel ? raiseActionLabel : callLabel;
       gtoReason = gtoAction === callLabel
         ? `Strong equity (${strength.detailLabel}) easily clears pot-odds break-even (~${Math.round((villainBetPct / (100 + 2 * villainBetPct)) * 100)}%) to call.`
         : `Semi-bluff raising ${strength.detailLabel} against a small ${villainBetPct}% stab applies maximum fold pressure.`;
@@ -1101,12 +1231,11 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         exploitNote = `Exploit vs The Nit: Size down slightly to 66% pot so their tight medium pairs still call rather than snap-folding to an overbet.`;
       }
     } else {
-      // Facing bet from Nit
       if (villainBetPct >= 50 && (strength.tier === 'medium' || strength.tier === 'weakPair' || strength.tier === 'weakDraw')) {
         optimal = 'Fold';
         exploitNote = `Exploit vs The Nit (13% VPIP · 8% Bluff): Their ${villainBetPct}% bet is heavily value-weighted. Over-fold bluff-catchers like ${strength.detailLabel}.`;
-      } else if (strength.tier === 'strong' && optimal === raiseActionLabel) {
-        optimal = actions[1]; // Call
+      } else if (strength.tier === 'strong' && optimal === raiseActionLabel && actions[1] !== optimal) {
+        optimal = actions[1];
         exploitNote = `Exploit vs The Nit: Flat-call instead of raising—raising isolates you against a Nit's nutted sets/two-pairs.`;
       }
     }
@@ -1126,12 +1255,11 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         exploitNote = `Exploit vs Calling Station: Value-bet thinner (${strength.detailLabel}) for 66% pot instead of checking—they pay off with worse pairs and Ace-high.`;
       }
     } else {
-      // Facing bet from Calling Station
       if (villainBetPct >= 66 && (strength.tier === 'medium' || strength.tier === 'weakPair')) {
         optimal = 'Fold';
         exploitNote = `Exploit vs Calling Station: Passive stations rarely bluff large sizings (${villainBetPct}%). Make an exploitative fold with ${strength.detailLabel}.`;
-      } else if (strength.tier === 'strongDraw' && optimal === raiseActionLabel) {
-        optimal = actions[1]; // Call
+      } else if (strength.tier === 'strongDraw' && optimal === raiseActionLabel && actions[1] !== optimal) {
+        optimal = actions[1];
         exploitNote = `Exploit vs Calling Station: Just Call with your draw—semi-bluff raising loses EV when Villain never folds.`;
       }
     }
@@ -1145,16 +1273,19 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
         exploitNote = `Exploit vs LAG Maniac: Avoid thin stabs with air—LAGs attack small bets with aggressive raises.`;
       }
     } else {
-      // Facing bet from LAG
       if (strength.tier === 'medium' || (strength.tier === 'weakPair' && villainBetPct <= 66)) {
-        optimal = actions[1]; // Call
+        optimal = actions[1];
         exploitNote = `Exploit vs LAG Maniac (82% C-Bet): Bluff-catch wider! Call with ${strength.detailLabel} to punish their massively over-bluffed range.`;
-      } else if (strength.tier === 'monster' || strength.tier === 'strongDraw') {
+      } else if ((strength.tier === 'monster' || strength.tier === 'strongDraw') && raiseActionLabel !== actions[1]) {
         optimal = raiseActionLabel;
         exploitNote = `Exploit vs LAG Maniac: Punish their wide ${villainBetPct}% stab with a ${raiseActionLabel}—forces folds from trash and builds pots vs stubborn calls.`;
       }
     }
   }
+
+  // Guarantee legal action membership
+  if (!actions.includes(gtoAction)) gtoAction = actions[0];
+  if (!actions.includes(optimal)) optimal = gtoAction;
 
   const deviatedFromGTO = optimal !== gtoAction;
   const reason = exploitNote || gtoReason;
@@ -1166,7 +1297,6 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
     if (a === optimal) {
       evLossMap[a] = 0;
     } else if (a === gtoAction && deviatedFromGTO) {
-      // Choosing GTO when an exploit is better is a minor missed-EV leak (~0.35bb)
       evLossMap[a] = Number((0.30 + rng() * 0.20).toFixed(2));
     } else if (Math.abs(idx - optIdx) === 1) {
       evLossMap[a] = Number((0.55 + rng() * 0.45).toFixed(2));
@@ -1223,7 +1353,7 @@ function generatePostflopSpot(variant = 'NLH', rng = Math.random, config = {}) {
 }
 
 /* ============================================================================
-   6. MATH BLITZ & BLOCKER PUZZLE GENERATORS
+6. MATH BLITZ & BLOCKER PUZZLE GENERATORS
    ============================================================================ */
 
 function generateMathQuestion(category = 'Mixed', rng = Math.random) {
@@ -1235,10 +1365,13 @@ function generateMathQuestion(category = 'Mixed', rng = Math.random) {
     const lastBet = (Math.floor(rng() * 8) + 2) * 5;
     const callers = rng() > 0.45 ? 1 : 0;
     const trail = callers * lastBet;
-    const exact = calculateMaxPotBet(pot, lastBet, 0, trail);
+    // Pot in middle includes pre-bet pot + bet + trail; Max Total = 3*lastBet + trail + pot
+    const exact = calculateMaxPotAdditional(pot + lastBet + trail, lastBet);
     const distractors = new Set([exact]);
-    const offsets = [-15, -10, -5, 5, 10, 15, 20];
-    while (distractors.size < 4) {
+    const offsets = [-20, -15, -10, -5, 5, 10, 15, 20];
+    let guard = 0;
+    while (distractors.size < 4 && guard < 50) {
+      guard++;
       const off = offsets[Math.floor(rng() * offsets.length)];
       if (exact + off > lastBet) distractors.add(exact + off);
     }
@@ -1259,8 +1392,11 @@ function generateMathQuestion(category = 'Mixed', rng = Math.random) {
     const bet = Math.round(pot * betFrac);
     const exact = Math.round((bet / (pot + 2 * bet)) * 100);
     const distractors = new Set([exact]);
-    while (distractors.size < 4) {
-      distractors.add(Math.max(8, Math.min(48, exact + (Math.floor(rng() * 5) - 2) * 4 + (rng() > 0.5 ? 2 : -2))));
+    let guard = 0;
+    while (distractors.size < 4 && guard < 50) {
+      guard++;
+      const cand = Math.max(8, Math.min(48, exact + (Math.floor(rng() * 7) - 3) * 3));
+      distractors.add(cand);
     }
     return {
       category: 'Pot Odds Equity',
@@ -1278,8 +1414,11 @@ function generateMathQuestion(category = 'Mixed', rng = Math.random) {
     const bet = [Math.round(pot * 0.33), Math.round(pot * 0.5), Math.round(pot * 0.75), pot, Math.round(pot * 1.5)][Math.floor(rng() * 5)];
     const exact = Math.round((pot / (pot + bet)) * 100);
     const distractors = new Set([exact]);
-    while (distractors.size < 4) {
-      distractors.add(Math.max(20, Math.min(85, exact + (Math.floor(rng() * 5) - 2) * 5)));
+    let guard = 0;
+    while (distractors.size < 4 && guard < 50) {
+      guard++;
+      const cand = Math.max(20, Math.min(85, exact + (Math.floor(rng() * 7) - 3) * 5));
+      distractors.add(cand);
     }
     return {
       category: 'MDF',
@@ -1301,8 +1440,11 @@ function generateMathQuestion(category = 'Mixed', rng = Math.random) {
   ];
   const pick = scenarios[Math.floor(rng() * scenarios.length)];
   const distractors = new Set([pick.exact]);
-  while (distractors.size < 4) {
-    distractors.add(Math.max(8, Math.min(68, pick.exact + (Math.floor(rng() * 5) - 2) * 6)));
+  let guard = 0;
+  while (distractors.size < 4 && guard < 50) {
+    guard++;
+    const cand = Math.max(8, Math.min(68, pick.exact + (Math.floor(rng() * 7) - 3) * 5));
+    distractors.add(cand);
   }
   return {
     category: 'Outs (Rule of 2 & 4)',
@@ -1364,7 +1506,7 @@ const BLOCKER_SCENARIOS = [
 ];
 
 /* ============================================================================
-   7. SHARED UI: PLAYING CARD, SWIPE HOOK, ARCHETYPE ICON & SVG CHARTS
+7. SHARED UI: PLAYING CARD, SWIPE HOOK, ARCHETYPE ICON & SVG CHARTS
    ============================================================================ */
 
 function ArchetypeIcon({ styleKey, className = 'w-3.5 h-3.5' }) {
@@ -1376,22 +1518,29 @@ function ArchetypeIcon({ styleKey, className = 'w-3.5 h-3.5' }) {
 
 function useSwipe(onSwipeLeft, onSwipeRight, enabled = true) {
   const startX = useRef(null);
+  const deltaXRef = useRef(0);
   const [deltaX, setDeltaX] = useState(0);
 
   const onTouchStart = (e) => {
     if (!enabled) return;
     startX.current = e.touches[0].clientX;
+    deltaXRef.current = 0;
   };
   const onTouchMove = (e) => {
     if (!enabled || startX.current === null) return;
     const dx = e.touches[0].clientX - startX.current;
-    if (Math.abs(dx) > 12) setDeltaX(Math.max(-90, Math.min(90, dx)));
+    if (Math.abs(dx) > 12) {
+      const clamped = Math.max(-90, Math.min(90, dx));
+      deltaXRef.current = clamped;
+      setDeltaX(clamped);
+    }
   };
   const onTouchEnd = () => {
     if (!enabled || startX.current === null) return;
-    if (deltaX < -55) onSwipeLeft?.();
-    else if (deltaX > 55) onSwipeRight?.();
+    if (deltaXRef.current < -55) onSwipeLeft?.();
+    else if (deltaXRef.current > 55) onSwipeRight?.();
     startX.current = null;
+    deltaXRef.current = 0;
     setDeltaX(0);
   };
 
@@ -1532,7 +1681,7 @@ function EloSparklineSVG({ history }) {
 }
 
 /* ============================================================================
-   8. MODE 1: PREFLOP DOJO (DRILL + 13x13 MATRIX + PAINT-THE-RANGE QUIZ)
+8. MODE 1: PREFLOP DOJO (DRILL + 13x13 MATRIX + PAINT-THE-RANGE QUIZ)
    ============================================================================ */
 
 function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
@@ -1540,7 +1689,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   const [position, setPosition] = useState('CO');
   const [scenario, setScenario] = useState('RFI');
   const [stackDepth, setStackDepth] = useState('100bb');
-  const [selectedCell, setSelectedCell] = useState(null);
+  const [selectedCoords, setSelectedCoords] = useState(null);
 
   const [painted, setPainted] = useState(() => new Set());
   const [paintGrade, setPaintGrade] = useState(null);
@@ -1548,15 +1697,29 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   const [drillHand, setDrillHand] = useState(null);
   const [drillResult, setDrillResult] = useState(null);
 
+  const validPositions = SCENARIO_VALID_POSITIONS[scenario] || POSITIONS;
+  const activePosition = validPositions.includes(position) ? position : validPositions[0];
+
+  const selectedCell = useMemo(() => {
+    if (!selectedCoords) return null;
+    const { r, c } = selectedCoords;
+    return {
+      code: getNLHHandCode(r, c),
+      gto: getNLHGTOAction(r, c, activePosition, scenario, stackDepth),
+    };
+  }, [selectedCoords, activePosition, scenario, stackDepth]);
+
   const dealNewDrill = useCallback(() => {
     soundEngine.playCard();
     const deck = shuffleDeck(createDeck());
-    const pos = scenario === 'BB Defense' ? 'BB' : POSITIONS[Math.floor(Math.random() * POSITIONS.length)];
     if (variant === 'PLO') {
+      const pos = POSITIONS[Math.floor(Math.random() * POSITIONS.length)];
       const cards = deck.slice(0, 4);
       const analysis = analyzePLOHand(cards, pos);
       setDrillHand({ variant: 'PLO', cards, pos, analysis });
     } else {
+      const pool = SCENARIO_VALID_POSITIONS[scenario] || POSITIONS;
+      const pos = pool[Math.floor(Math.random() * pool.length)];
       const cards = deck.slice(0, 2);
       const r1 = RANK_DESC.indexOf(cards[0].rank);
       const r2 = RANK_DESC.indexOf(cards[1].rank);
@@ -1598,7 +1761,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
           payload: {
             cards: drillHand.cards,
             pos: drillHand.pos,
-            scenario,
+            scenario: variant === 'PLO' ? 'Open' : scenario,
             stackDepth,
             optimal,
             reason: variant === 'PLO' ? drillHand.analysis.reason : drillHand.gto.reason,
@@ -1611,6 +1774,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
       setDrillResult({ choice, optimal, isCorrect, evLoss, reason });
       onRecordDecision({
         skillKey: variant === 'PLO' ? 'plo' : 'preflop',
+        extraSkillKey: variant === 'PLO' ? 'preflop' : undefined,
         evLoss,
         leakCategory: variant === 'PLO' ? 'PLO Hand Selection' : scenario === '3-Bet' ? 'SB vs BTN 3-Bet' : 'NLH Preflop RFI',
         mode: 'preflop',
@@ -1627,7 +1791,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.target.tagName === 'INPUT') return;
+      if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (subMode !== 'drill' && variant === 'NLH') return;
       if (e.code === 'Space' && drillResult) {
         e.preventDefault();
@@ -1660,7 +1824,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     for (let r = 0; r < 13; r++) {
       for (let c = 0; c < 13; c++) {
         const code = getNLHHandCode(r, c);
-        const gto = getNLHGTOAction(r, c, position, scenario, stackDepth);
+        const gto = getNLHGTOAction(r, c, activePosition, scenario, stackDepth);
         const shouldPlay = gto.primary !== 'Fold';
         const didPaint = painted.has(code);
         if (shouldPlay) totalTarget++;
@@ -1686,11 +1850,20 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     setPaintGrade(null);
   };
 
+  const handleScenarioChange = (nextScen) => {
+    setScenario(nextScen);
+    const nextValid = SCENARIO_VALID_POSITIONS[nextScen] || POSITIONS;
+    if (!nextValid.includes(position)) {
+      setPosition(nextValid[0]);
+    }
+    resetPaint();
+  };
+
   return (
     <div className="space-y-3 sm:space-y-4">
       {/* Controls Bar */}
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-2.5 sm:p-3 flex flex-wrap items-center justify-between gap-2">
-        {variant === 'NLH' && (
+        {variant === 'NLH' ? (
           <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800 w-full sm:w-auto">
             {[
               { id: 'drill', label: 'Drill' },
@@ -1708,6 +1881,10 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               </button>
             ))}
           </div>
+        ) : (
+          <div className="text-xs font-mono text-amber-300 font-semibold px-1">
+            PLO 4-Card Structure &amp; Opening Drill
+          </div>
         )}
 
         {variant === 'NLH' && (
@@ -1716,7 +1893,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               {NLH_SCENARIOS.map((s) => (
                 <button
                   key={s}
-                  onClick={() => { setScenario(s); resetPaint(); }}
+                  onClick={() => handleScenarioChange(s)}
                   className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap transition ${
                     scenario === s ? 'bg-slate-700 text-emerald-400' : 'text-slate-400 hover:text-white'
                   }`}
@@ -1743,12 +1920,12 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 
         {variant === 'NLH' && (subMode === 'matrix' || subMode === 'paint') && (
           <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 w-full justify-between sm:w-auto">
-            {POSITIONS.map((p) => (
+            {validPositions.map((p) => (
               <button
                 key={p}
                 onClick={() => { setPosition(p); resetPaint(); }}
                 className={`flex-1 sm:flex-none px-2.5 py-1 rounded text-xs font-mono font-bold transition ${
-                  position === p ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  activePosition === p ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
                 }`}
               >
                 {p}
@@ -1765,7 +1942,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
             <div className="bg-[#111827] border border-emerald-500/30 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs sm:text-sm text-slate-200 flex items-center gap-2">
                 <Paintbrush className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Tap cells to paint the GTO <strong>{position} {scenario}</strong> ({stackDepth}) continuing range.</span>
+                <span>Tap cells to paint the GTO <strong>{activePosition} {scenario}</strong> ({stackDepth}) continuing range.</span>
               </div>
               <div className="flex items-center gap-2">
                 <button onClick={resetPaint} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold">
@@ -1778,7 +1955,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
                 >
                   Grade Range
                 </button>
-              </div>
+	      </div>
             </div>
           )}
 
@@ -1798,7 +1975,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               {RANK_DESC.map((_, r) =>
                 RANK_DESC.map((__, c) => {
                   const code = getNLHHandCode(r, c);
-                  const gto = getNLHGTOAction(r, c, position, scenario, stackDepth);
+                  const gto = getNLHGTOAction(r, c, activePosition, scenario, stackDepth);
                   let bg = 'bg-slate-800/80 text-slate-400';
 
                   if (subMode === 'matrix') {
@@ -1824,7 +2001,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
                   return (
                     <button
                       key={`${r}-${c}`}
-                      onClick={() => (subMode === 'paint' ? togglePaintCell(code) : setSelectedCell({ code, gto }))}
+                      onClick={() => (subMode === 'paint' ? togglePaintCell(code) : setSelectedCoords({ r, c }))}
                       className={`aspect-square rounded-[2px] sm:rounded text-[8px] sm:text-[11px] font-mono font-bold flex items-center justify-center transition touch-manipulation select-none active:scale-90 ${bg} ${
                         selectedCell?.code === code && subMode === 'matrix' ? 'ring-2 ring-white z-10' : ''
                       }`}
@@ -1970,7 +2147,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 }
 
 /* ============================================================================
-   9. MODE 2: UPGRADED v2.1 POSTFLOP LAB (CONFIG, ACTION LOG & EXPLOITS)
+9. MODE 2: UPGRADED v2.1 POSTFLOP LAB (CONFIG, ACTION LOG & EXPLOITS)
    ============================================================================ */
 
 function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
@@ -1979,7 +2156,7 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   const [villainPosSetting, setVillainPosSetting] = useState('Random');
   const [villainStyle, setVillainStyle] = useState('gto');
   const [streetSetting, setStreetSetting] = useState('All');
-  const [nodeSetting, setNodeSetting] = useState('Auto'); // 'Auto' | 'checked_to' | 'facing_bet'
+  const [nodeSetting, setNodeSetting] = useState('Auto');
 
   const labConfig = useMemo(
     () => ({ heroPosSetting, villainPosSetting, villainStyle, streetSetting, nodeSetting }),
@@ -1988,13 +2165,13 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 
   const [spot, setSpot] = useState(() => generatePostflopSpot(variant, Math.random, labConfig));
   const [result, setResult] = useState(null);
+  const isFirstMount = useRef(true);
 
-  // Prevent Hero and Villain from ever sharing the same seat
   const handleHeroPosChange = (pos) => {
     triggerHaptic(8);
     if (pos !== 'Random' && pos === villainPosSetting) {
       if (heroPosSetting !== 'Random') {
-        setVillainPosSetting(heroPosSetting); // Clean swap!
+        setVillainPosSetting(heroPosSetting);
       } else {
         const alt = POSTFLOP_ORDER.find((p) => p !== pos) || 'BTN';
         setVillainPosSetting(alt);
@@ -2007,7 +2184,7 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     triggerHaptic(8);
     if (pos !== 'Random' && pos === heroPosSetting) {
       if (villainPosSetting !== 'Random') {
-        setHeroPosSetting(villainPosSetting); // Clean swap!
+        setHeroPosSetting(villainPosSetting);
       } else {
         const alt = POSTFLOP_ORDER.find((p) => p !== pos) || 'BB';
         setHeroPosSetting(alt);
@@ -2022,8 +2199,11 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
     setResult(null);
   }, [variant, labConfig]);
 
-  // Regenerate cleanly whenever variant or config changes
   useEffect(() => {
+    if (isFirstMount.current) {
+      isFirstMount.current = false;
+      return;
+    }
     setSpot(generatePostflopSpot(variant, Math.random, labConfig));
     setResult(null);
   }, [variant, labConfig]);
@@ -2049,21 +2229,26 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
         }
       }
       setResult({ action, isCorrect, evLoss });
-      onRecordDecision({ skillKey: 'postflop', evLoss, leakCategory: spot.leakCategory, mode: 'postflop' });
+      onRecordDecision({
+        skillKey: 'postflop',
+        extraSkillKey: spot.variant === 'PLO' ? 'plo' : undefined,
+        evLoss,
+        leakCategory: spot.leakCategory,
+        mode: 'postflop',
+      });
     },
     [result, spot, onRecordDecision, onQueueSRS]
   );
 
-  // Swipe support: Left = passive (Check/Fold), Right = middle action (Call / 33% Bet)
   const { handlers: swipeHandlers, deltaX } = useSwipe(
     () => !result && handleAction(spot.actions[0]),
-    () => !result && handleAction(spot.actions[1]),
+    () => !result && spot.actions[1] && handleAction(spot.actions[1]),
     !result
   );
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.target.tagName === 'INPUT') return;
+      if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.code === 'Space' && result) {
         e.preventDefault();
         nextSpot();
@@ -2077,6 +2262,12 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
   }, [result, nextSpot, spot, handleAction]);
 
   const seatChoices = ['Random', ...POSTFLOP_ORDER];
+  const actionGridClass =
+    spot.actions.length === 2
+      ? 'grid-cols-2'
+      : spot.actions.length === 3
+      ? 'grid-cols-3'
+      : 'grid-cols-2 sm:grid-cols-4';
 
   return (
     <div className="space-y-3">
@@ -2254,7 +2445,6 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
           </div>
         )}
 
-        {/* Highlighted Current Street Action Before Hero */}
         <div className={`rounded-lg px-3 py-2 border text-xs sm:text-sm font-medium flex items-start gap-2 ${
           spot.node === 'facing_bet'
             ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
@@ -2269,8 +2459,14 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
       <div
         {...swipeHandlers}
         style={{ transform: `translateX(${deltaX * 0.3}px)` }}
-        className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-4 transition-transform duration-75 touch-pan-y select-none"
+        className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-4 relative transition-transform duration-75 touch-pan-y select-none"
       >
+        {Math.abs(deltaX) > 20 && !result && (
+          <div className={`absolute top-3 right-3 z-10 px-2.5 py-1 rounded-full text-xs font-bold font-mono ${deltaX < 0 ? 'bg-rose-500 text-white' : 'bg-emerald-500 text-slate-950'}`}>
+            {deltaX < 0 ? `← ${spot.actions[0].toUpperCase()}` : `${(spot.actions[1] || '').toUpperCase()} →`}
+          </div>
+        )}
+
         {/* Villain Seat Strip & IP/OOP Badges */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/65 border border-emerald-900/60 rounded-xl p-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -2359,7 +2555,7 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
         </div>
 
         {/* Context-Aware Thumb-Zone Action Buttons */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+        <div className={`grid ${actionGridClass} gap-2.5 pt-1`}>
           {spot.actions.map((act, i) => {
             const isOpt = result && act === spot.optimal;
             const isPicked = result && act === result.action;
@@ -2402,7 +2598,6 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
               </span>
             </div>
 
-            {/* Explicit Exploitative Adjustment Callout */}
             {spot.villainStyle !== 'gto' && (
               <div className={`rounded-lg p-2.5 border text-xs space-y-1 ${
                 spot.deviatedFromGTO
@@ -2461,7 +2656,7 @@ function PostflopLab({ variant, fourColor, onRecordDecision, onQueueSRS }) {
 }
 
 /* ============================================================================
-   10. MODE 3: MATH BLITZ (60s TIMED ARCADE)
+10. MODE 3: MATH BLITZ (60s TIMED ARCADE)
    ============================================================================ */
 
 function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }) {
@@ -2475,15 +2670,20 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
 
   const multiplier = Math.min(5, 1 + Math.floor(streak / 3));
 
+  // Stable 1-second interval that never resets on answers
   useEffect(() => {
     if (!active) return;
-    if (timeLeft <= 0) {
+    const t = setInterval(() => {
+      setTimeLeft((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [active]);
+
+  useEffect(() => {
+    if (active && timeLeft <= 0) {
       setActive(false);
       if (score > highScore) onUpdateHighScore(score);
-      return;
     }
-    const t = setInterval(() => setTimeLeft((s) => s - 1), 1000);
-    return () => clearInterval(t);
   }, [active, timeLeft, score, highScore, onUpdateHighScore]);
 
   const startBlitz = () => {
@@ -2500,19 +2700,32 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
   const handleOption = useCallback(
     (opt) => {
       if (!active || feedback) return;
+      const isPloMath = question.leakCategory === 'PLO Pot-Limit Math';
       if (opt === question.correct) {
         soundEngine.playCorrect(streak + 1);
         triggerHaptic(15);
         setScore((s) => s + 100 * multiplier);
         setStreak((st) => st + 1);
-        onRecordDecision({ skillKey: 'math', evLoss: 0, leakCategory: question.leakCategory, mode: 'math' });
+        onRecordDecision({
+          skillKey: 'math',
+          extraSkillKey: isPloMath ? 'plo' : undefined,
+          evLoss: 0,
+          leakCategory: question.leakCategory,
+          mode: 'math',
+        });
         setQuestion(generateMathQuestion(category));
       } else {
         soundEngine.playError();
         triggerHaptic([35, 25, 35]);
         setStreak(0);
         setFeedback({ picked: opt, correct: question.correct, formula: question.formula });
-        onRecordDecision({ skillKey: 'math', evLoss: 0.9, leakCategory: question.leakCategory, mode: 'math' });
+        onRecordDecision({
+          skillKey: 'math',
+          extraSkillKey: isPloMath ? 'plo' : undefined,
+          evLoss: 0.9,
+          leakCategory: question.leakCategory,
+          mode: 'math',
+        });
       }
     },
     [active, feedback, question, streak, multiplier, category, onRecordDecision]
@@ -2525,7 +2738,7 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
 
   useEffect(() => {
     const onKey = (e) => {
-      if (!active || e.target.tagName === 'INPUT') return;
+      if (!active || isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.code === 'Space' && feedback) {
         e.preventDefault();
         continueAfterMiss();
@@ -2653,7 +2866,7 @@ function MathBlitz({ fourColor, highScore, onUpdateHighScore, onRecordDecision }
 }
 
 /* ============================================================================
-   11. MODE 4: BLOCKER & NUT-READING DETECTIVE
+11. MODE 4: BLOCKER & NUT-READING DETECTIVE
    ============================================================================ */
 
 function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
@@ -2673,7 +2886,13 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
         onQueueSRS({ type: 'blocker', variant: scenario.variant, evLoss, payload: scenario });
       }
       setResult({ opt, isCorrect, evLoss });
-      onRecordDecision({ skillKey: 'blockers', evLoss, leakCategory: 'River Bluff-Catching', mode: 'blockers' });
+      onRecordDecision({
+        skillKey: 'blockers',
+        extraSkillKey: scenario.variant === 'PLO' ? 'plo' : undefined,
+        evLoss,
+        leakCategory: 'River Bluff-Catching',
+        mode: 'blockers',
+      });
     },
     [result, scenario, onRecordDecision, onQueueSRS]
   );
@@ -2686,7 +2905,7 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.target.tagName === 'INPUT') return;
+      if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.code === 'Space' && result) {
         e.preventDefault();
         nextPuzzle();
@@ -2772,9 +2991,8 @@ function BlockerDetective({ fourColor, onRecordDecision, onQueueSRS }) {
     </div>
   );
 }
-
 /* ============================================================================
-   12. MODE 5: HEADS-UP BOT ARENA ("THE GAUNTLET")
+12. MODE 5: HEADS-UP BOT ARENA ("THE GAUNTLET")
    ============================================================================ */
 
 function BotArena({ variant, fourColor, onRecordArenaHand }) {
@@ -2784,14 +3002,26 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
   const [hand, setHand] = useState(null);
   const bot = BOT_PROFILES[botKey];
 
+  const r1 = (n) => Math.round(n * 10) / 10;
+
   const dealHand = useCallback(() => {
     soundEngine.playCard();
+    setEquity(null);
     const deck = shuffleDeck(createDeck());
     const n = variant === 'PLO' ? 4 : 2;
     setHand({
-      variant, street: 0, heroHole: deck.slice(0, n), botHole: deck.slice(n, n * 2), fullBoard: deck.slice(n * 2, n * 2 + 5),
-      pot: 3, heroStack: 99, botStack: 98, toCall: 1, status: 'playing',
-      message: `Preflop: Blinds 1bb/2bb. ${bot.name} posts 2bb.`, replay: [],
+      variant,
+      street: 0,
+      heroHole: deck.slice(0, n),
+      botHole: deck.slice(n, n * 2),
+      fullBoard: deck.slice(n * 2, n * 2 + 5),
+      pot: 3,
+      heroStack: 99,
+      botStack: 98,
+      toCall: 1,
+      status: 'playing',
+      message: `Preflop: Blinds 1bb/2bb. ${bot.name} posts 2bb.`,
+      replay: [],
     });
   }, [variant, bot.name]);
 
@@ -2800,8 +3030,18 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
   useEffect(() => {
     if (!hand || !showHud || hand.status !== 'playing') return;
     let cancelled = false;
-    const vb = hand.street === 0 ? [] : hand.street === 1 ? hand.fullBoard.slice(0, 3) : hand.street === 2 ? hand.fullBoard.slice(0, 4) : hand.fullBoard;
-    simulateEquityAsync(hand.variant, hand.heroHole, vb, 500).then((eq) => { if (!cancelled) setEquity(eq); });
+    setEquity(null);
+    const vb =
+      hand.street === 0
+        ? []
+        : hand.street === 1
+        ? hand.fullBoard.slice(0, 3)
+        : hand.street === 2
+        ? hand.fullBoard.slice(0, 4)
+        : hand.fullBoard;
+    simulateEquityAsync(hand.variant, hand.heroHole, vb, 500).then((eq) => {
+      if (!cancelled) setEquity(eq);
+    });
     return () => { cancelled = true; };
   }, [hand?.street, hand?.heroHole, hand?.status, showHud]);
 
@@ -2812,10 +3052,17 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
     return hand.fullBoard;
   }, [hand]);
 
+  // Effective max additional chips Hero can wager (never exceeds Villain's callable stack)
   const maxBet = useMemo(() => {
     if (!hand) return 10;
-    return hand.variant === 'PLO' ? Math.min(hand.heroStack, calculateMaxPotBet(hand.pot, hand.toCall, 0, 0)) : hand.heroStack;
+    const effMax = r1(Math.min(hand.heroStack, hand.toCall + hand.botStack));
+    if (hand.variant === 'PLO') {
+      return r1(Math.min(effMax, calculateMaxPotAdditional(hand.pot, hand.toCall)));
+    }
+    return effMax;
   }, [hand]);
+
+  const canRaise = hand ? maxBet > hand.toCall : false;
 
   const act = (type) => {
     if (!hand || hand.status !== 'playing') return;
@@ -2824,30 +3071,34 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
     const eqNow = equity ?? 50;
 
     if (type === 'fold') {
+      if (hand.toCall === 0) return;
       soundEngine.playError();
       triggerHaptic([30, 20, 30]);
       const evDelta = eqNow > 45 ? -1.8 : 0;
       const replay = [...hand.replay, { street: stName, action: 'Fold', evDelta, advice: eqNow > 45 ? `Folded with ~${eqNow}% equity.` : 'Disciplined fold.' }];
       setHand({ ...hand, status: 'lost', message: `You folded. ${bot.name} wins ${hand.pot}bb.`, replay });
-      onRecordArenaHand(-(100 - hand.heroStack));
+      onRecordArenaHand(r1(hand.heroStack - 100));
       return;
     }
 
     soundEngine.playChip();
     triggerHaptic(14);
+    const minRaise = r1(Math.min(maxBet, hand.toCall > 0 ? (hand.street === 0 ? hand.toCall + 2 : hand.toCall * 2) : 2));
+    const potAfterCall = hand.pot + hand.toCall;
+
     let betSize = 0;
     let actionLabel = 'Check/Call';
     if (type === 'call') {
-      betSize = Math.min(hand.heroStack, hand.toCall);
+      betSize = r1(Math.min(hand.heroStack, hand.toCall));
       actionLabel = hand.toCall > 0 ? `Call ${betSize}bb` : 'Check';
     } else if (type === '33') {
-      betSize = Math.min(maxBet, Math.max(hand.toCall + 2, Math.round(hand.pot * 0.33)));
-      actionLabel = `Bet 33% (${betSize}bb)`;
+      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.33))));
+      actionLabel = hand.toCall > 0 ? `Raise (${betSize}bb)` : `Bet 33% (${betSize}bb)`;
     } else if (type === '66') {
-      betSize = Math.min(maxBet, Math.max(hand.toCall + 2, Math.round(hand.pot * 0.66)));
-      actionLabel = `Bet 66% (${betSize}bb)`;
+      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.66))));
+      actionLabel = hand.toCall > 0 ? `Raise 66% (${betSize}bb)` : `Bet 66% (${betSize}bb)`;
     } else if (type === 'pot') {
-      betSize = Math.min(maxBet, Math.max(hand.toCall + 3, Math.round(hand.pot)));
+      betSize = r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall))));
       actionLabel = `Pot (${betSize}bb)`;
     } else if (type === 'jam') {
       betSize = maxBet;
@@ -2864,37 +3115,90 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
 
     if (botFolds) {
       soundEngine.playCorrect();
-      const wonPot = Number((hand.pot + betSize).toFixed(1));
-      setHand({ ...hand, pot: wonPot, heroStack: Number((hand.heroStack - betSize + wonPot).toFixed(1)), status: 'won', message: `${bot.name} folds! You win ${wonPot}bb.`, replay: newReplay });
-      onRecordArenaHand(wonPot - (100 - (hand.heroStack - betSize)));
+      const wonPot = r1(hand.pot + betSize);
+      const finalHeroStack = r1(hand.heroStack - betSize + wonPot);
+      setHand({
+        ...hand,
+        pot: wonPot,
+        heroStack: finalHeroStack,
+        status: 'won',
+        message: `${bot.name} folds! You win ${wonPot}bb.`,
+        replay: newReplay,
+      });
+      onRecordArenaHand(r1(finalHeroStack - 100));
       return;
     }
 
-    const botCall = Math.min(hand.botStack, Math.max(0, betSize - hand.toCall));
-    const nextPot = Number((hand.pot + betSize + botCall).toFixed(1));
-    const nextHeroStack = Number((hand.heroStack - betSize).toFixed(1));
-    const nextBotStack = Number((hand.botStack - botCall).toFixed(1));
+    const botCall = r1(Math.min(hand.botStack, Math.max(0, betSize - hand.toCall)));
+    const nextPot = r1(hand.pot + betSize + botCall);
+    const nextHeroStack = r1(hand.heroStack - betSize);
+    const nextBotStack = r1(hand.botStack - botCall);
 
     if (hand.street >= 3 || nextHeroStack <= 0 || nextBotStack <= 0) {
       const hEval = evaluateHand(hand.variant, hand.heroHole, hand.fullBoard);
       const bEval = evaluateHand(hand.variant, hand.botHole, hand.fullBoard);
-      let status = 'tie', msg = `Split Pot (${hEval.label}).`, net = 0;
+      let status = 'tie';
+      let msg = `Split Pot ${nextPot}bb (${hEval.label}).`;
+      let finalHeroStack = r1(nextHeroStack + nextPot / 2);
+      let finalBotStack = r1(nextBotStack + nextPot / 2);
+
       if (hEval.score > bEval.score) {
-        status = 'won'; soundEngine.playCorrect(2); msg = `You WIN ${nextPot}bb! ${hEval.label} beats ${bEval.label}.`; net = nextHeroStack + nextPot - 100;
+        status = 'won';
+        soundEngine.playCorrect(2);
+        msg = `You WIN ${nextPot}bb! ${hEval.label} beats ${bEval.label}.`;
+        finalHeroStack = r1(nextHeroStack + nextPot);
+        finalBotStack = nextBotStack;
       } else if (bEval.score > hEval.score) {
-        status = 'lost'; soundEngine.playError(); msg = `${bot.name} wins ${nextPot}bb (${bEval.label} beats ${hEval.label}).`; net = nextHeroStack - 100;
+        status = 'lost';
+        soundEngine.playError();
+        msg = `${bot.name} wins ${nextPot}bb (${bEval.label} beats ${hEval.label}).`;
+        finalHeroStack = nextHeroStack;
+        finalBotStack = r1(nextBotStack + nextPot);
       }
-      setHand({ ...hand, street: 4, pot: nextPot, heroStack: status === 'won' ? Number((nextHeroStack + nextPot).toFixed(1)) : nextHeroStack, botStack: nextBotStack, status, message: msg, replay: newReplay });
-      onRecordArenaHand(net);
+
+      setHand({
+        ...hand,
+        street: 4,
+        pot: nextPot,
+        heroStack: finalHeroStack,
+        botStack: finalBotStack,
+        toCall: 0,
+        status,
+        message: msg,
+        replay: newReplay,
+      });
+      onRecordArenaHand(r1(finalHeroStack - 100));
       return;
     }
 
     const nextStreet = hand.street + 1;
-    const botLeads = Math.random() < bot.bluffRate + (botStrength > 0.35 ? 0.35 : 0);
-    const botLeadAmt = botLeads ? Math.min(nextBotStack, Math.max(2, Math.round(nextPot * 0.5))) : 0;
+    const nextBoard =
+      nextStreet === 1
+        ? hand.fullBoard.slice(0, 3)
+        : nextStreet === 2
+        ? hand.fullBoard.slice(0, 4)
+        : hand.fullBoard;
+    const nextBotEval = evaluateHand(hand.variant, hand.botHole, nextBoard);
+    const nextBotStrength = nextBotEval.category / 6;
+
+    const botLeads = Math.random() < bot.bluffRate + (nextBotStrength > 0.35 ? 0.35 : 0);
+    const rawLead = Math.max(2, Math.round(nextPot * 0.5));
+    const maxBotLead = hand.variant === 'PLO'
+      ? Math.min(nextBotStack, nextHeroStack, nextPot)
+      : Math.min(nextBotStack, nextHeroStack);
+    const botLeadAmt = botLeads ? r1(Math.min(maxBotLead, rawLead)) : 0;
+
     setHand({
-      ...hand, street: nextStreet, pot: Number((nextPot + botLeadAmt).toFixed(1)), heroStack: nextHeroStack, botStack: Number((nextBotStack - botLeadAmt).toFixed(1)), toCall: botLeadAmt,
-      message: botLeadAmt > 0 ? `${bot.name} bets ${botLeadAmt}bb on the ${streetNames[nextStreet]}.` : `${bot.name} checks the ${streetNames[nextStreet]}.`,
+      ...hand,
+      street: nextStreet,
+      pot: r1(nextPot + botLeadAmt),
+      heroStack: nextHeroStack,
+      botStack: r1(nextBotStack - botLeadAmt),
+      toCall: botLeadAmt,
+      message:
+        botLeadAmt > 0
+          ? `${bot.name} bets ${botLeadAmt}bb on the ${streetNames[nextStreet]}.`
+          : `${bot.name} checks the ${streetNames[nextStreet]}.`,
       replay: newReplay,
     });
   };
@@ -2979,18 +3283,22 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
         {hand.status === 'playing' ? (
           <div className="space-y-2">
             <div className="grid grid-cols-2 gap-2">
-              <button onClick={() => act('fold')} className="min-h-[50px] rounded-xl bg-rose-950/85 hover:bg-rose-900 border border-rose-500/40 text-rose-200 font-bold text-sm active:scale-95 transition">
+              <button
+                onClick={() => act('fold')}
+                disabled={hand.toCall === 0}
+                className="min-h-[50px] rounded-xl bg-rose-950/85 hover:bg-rose-900 disabled:opacity-40 disabled:cursor-not-allowed border border-rose-500/40 text-rose-200 font-bold text-sm active:scale-95 transition"
+              >
                 Fold
               </button>
               <button onClick={() => act('call')} className="min-h-[50px] rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-600 text-white font-bold text-sm active:scale-95 transition">
-                {hand.toCall > 0 ? `Call ${hand.toCall}bb` : 'Check'}
+                {hand.toCall > 0 ? `Call ${Math.min(hand.heroStack, hand.toCall)}bb` : 'Check'}
               </button>
             </div>
             <div className="grid grid-cols-4 gap-1.5">
-              <button onClick={() => act('33')} className="min-h-[46px] rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-slate-950 font-bold text-xs active:scale-95 transition">33%</button>
-              <button onClick={() => act('66')} className="min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs active:scale-95 transition">66%</button>
-              <button onClick={() => act('pot')} className="min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs active:scale-95 transition">POT</button>
-              <button onClick={() => act('jam')} className="min-h-[46px] rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-xs active:scale-95 transition">{hand.variant === 'PLO' ? 'MAX POT' : 'ALL-IN'}</button>
+              <button disabled={!canRaise} onClick={() => act('33')} className="min-h-[46px] rounded-xl bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">33%</button>
+              <button disabled={!canRaise} onClick={() => act('66')} className="min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">66%</button>
+              <button disabled={!canRaise} onClick={() => act('pot')} className="min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-xs active:scale-95 transition">POT</button>
+              <button disabled={!canRaise} onClick={() => act('jam')} className="min-h-[46px] rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-bold text-xs active:scale-95 transition">{hand.variant === 'PLO' ? 'MAX POT' : 'ALL-IN'}</button>
             </div>
           </div>
         ) : (
@@ -3023,7 +3331,7 @@ function BotArena({ variant, fourColor, onRecordArenaHand }) {
 }
 
 /* ============================================================================
-   13. MODE 6: DAILY "SPOT OF THE DAY"
+13. MODE 6: DAILY "SPOT OF THE DAY"
    ============================================================================ */
 
 function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
@@ -3041,25 +3349,46 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
     ];
   }, [today]);
 
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(savedToday ? savedToday.length : 0);
   const [results, setResults] = useState(savedToday || []);
   const [copied, setCopied] = useState(false);
   const isFinished = results.length >= 5;
   const current = gauntlet[step];
 
   const submitAnswer = (choice) => {
-    if (isFinished) return;
-    let evLoss = 0, isOptimal = false;
-    if (current.type === 'postflop') { evLoss = current.data.evLossMap[choice] ?? 1.2; isOptimal = choice === current.data.optimal; }
-    else if (current.type === 'math') { isOptimal = choice === current.data.correct; evLoss = isOptimal ? 0 : 1.0; }
-    else { isOptimal = choice === current.data.optimal; evLoss = isOptimal ? 0 : 1.5; }
+    if (isFinished || !current) return;
+    let evLoss = 0;
+    let isOptimal = false;
+    let skillKey = 'postflop';
+    let extraSkillKey;
+    let leakCategory = 'IP Postflop C-Betting';
+
+    if (current.type === 'postflop') {
+      evLoss = current.data.evLossMap[choice] ?? 1.2;
+      isOptimal = choice === current.data.optimal;
+      skillKey = 'postflop';
+      extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
+      leakCategory = current.data.leakCategory;
+    } else if (current.type === 'math') {
+      isOptimal = choice === current.data.correct;
+      evLoss = isOptimal ? 0 : 1.0;
+      skillKey = 'math';
+      extraSkillKey = current.data.leakCategory === 'PLO Pot-Limit Math' ? 'plo' : undefined;
+      leakCategory = current.data.leakCategory;
+    } else {
+      isOptimal = choice === current.data.optimal;
+      evLoss = isOptimal ? 0 : 1.5;
+      skillKey = 'blockers';
+      extraSkillKey = current.data.variant === 'PLO' ? 'plo' : undefined;
+      leakCategory = 'River Bluff-Catching';
+    }
 
     if (isOptimal) { soundEngine.playCorrect(); triggerHaptic(18); }
     else { soundEngine.playError(); triggerHaptic([30, 25, 30]); }
 
     const nextResults = [...results, { evLoss, isOptimal }];
     setResults(nextResults);
-    onRecordDecision({ skillKey: 'postflop', evLoss, leakCategory: 'IP Postflop C-Betting', mode: 'daily' });
+    onRecordDecision({ skillKey, extraSkillKey, evLoss, leakCategory, mode: 'daily' });
     if (nextResults.length === 5) onCompleteDaily(today, nextResults);
     else setStep((s) => s + 1);
   };
@@ -3123,7 +3452,7 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
               <p className="text-xs sm:text-sm text-slate-300 text-center">
                 Hero {current.data.heroPos} ({current.data.heroIsIP ? 'IP' : 'OOP'}) · {current.data.handLabel} · Pot {current.data.pot}bb
               </p>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className={`grid gap-2.5 ${current.data.actions.length === 3 ? 'grid-cols-3' : 'grid-cols-2'}`}>
                 {current.data.actions.map((a) => (
                   <button key={a} onClick={() => submitAnswer(a)} className="min-h-[52px] px-2 rounded-xl bg-slate-900 hover:bg-emerald-500 hover:text-slate-950 border border-slate-700 font-bold text-xs sm:text-sm transition active:scale-95">
                     {a}
@@ -3168,14 +3497,17 @@ function DailySpot({ fourColor, progress, onCompleteDaily, onRecordDecision }) {
 }
 
 /* ============================================================================
-   14. SPACED REPETITION LEAK QUEUE (SRS "FIX MY LEAKS")
+14. SPACED REPETITION LEAK QUEUE (SRS "FIX MY LEAKS")
    ============================================================================ */
 
 function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
-  const now = Date.now();
-  const dueItems = useMemo(() => srsQueue.filter((item) => item.nextDue <= now), [srsQueue, now]);
+  const dueItems = srsQueue.filter((item) => item.nextDue <= Date.now());
   const [feedback, setFeedback] = useState(null);
   const current = dueItems[0];
+
+  useEffect(() => {
+    setFeedback(null);
+  }, [current?.id]);
 
   if (!current) {
     return (
@@ -3210,8 +3542,9 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
   };
 
   const advance = () => {
-    onResolveSRS(current.id, feedback.isCorrect);
+    const wasCorrect = feedback.isCorrect;
     setFeedback(null);
+    onResolveSRS(current.id, wasCorrect);
   };
 
   return (
@@ -3262,7 +3595,7 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
           : p.prompt}
       </p>
 
-      <div className="grid grid-cols-2 gap-2.5">
+      <div className={`grid gap-2.5 ${options.length === 3 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {options.map((opt) => {
           let cls = 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white';
           if (feedback) {
@@ -3281,7 +3614,11 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
       {feedback && (
         <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3">
           <div className={`text-sm font-bold ${feedback.isCorrect ? 'text-emerald-400' : 'text-rose-400'}`}>
-            {feedback.isCorrect ? `LEAK PLUGGED! Promoted to Box ${Math.min(4, current.box + 1)}` : 'Reset to Box 1 — Review & Retry'}
+            {feedback.isCorrect
+              ? current.box >= 4
+                ? 'LEAK MASTERED & CLEARED!'
+                : `LEAK PLUGGED! Promoted to Box ${current.box + 1}`
+              : 'Reset to Box 1 — Queued to Retry'}
           </div>
           <p className="text-xs sm:text-sm text-slate-300">{feedback.reason}</p>
           <button onClick={advance} className="w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm ml-auto flex items-center justify-center gap-1">
@@ -3294,7 +3631,7 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
 }
 
 /* ============================================================================
-   15. MODE 7: ANALYTICS HUB (ELO, RADAR, SRS LEAK QUEUE, LEAK FINDER, BACKUP)
+15. MODE 7: ANALYTICS HUB (ELO, RADAR, SRS LEAK QUEUE, LEAK FINDER, BACKUP)
    ============================================================================ */
 
 function AnalyticsHub({ progress, fourColor, onDrillLeak, onResolveSRS, onImportProgress, onResetProgress }) {
@@ -3304,11 +3641,7 @@ function AnalyticsHub({ progress, fourColor, onDrillLeak, onResolveSRS, onImport
   const fileRef = useRef(null);
   const rank = getRankTier(progress.pokerIQ);
 
-  const dueSRSCount = useMemo(() => {
-    const now = Date.now();
-    return progress.srsQueue.filter((x) => x.nextDue <= now).length;
-  }, [progress.srsQueue]);
-
+  const dueSRSCount = progress.srsQueue.filter((x) => x.nextDue <= Date.now()).length;
   const accuracy = progress.totalDecisions > 0 ? Math.round((progress.optimalDecisions / progress.totalDecisions) * 100) : 0;
 
   const rankedLeaks = useMemo(() => {
@@ -3341,11 +3674,16 @@ function AnalyticsHub({ progress, fourColor, onDrillLeak, onResolveSRS, onImport
         if (typeof parsed.pokerIQ === 'number' && parsed.skills) {
           onImportProgress(parsed);
           setImportMsg('Imported!');
-        } else setImportMsg('Invalid file.');
-      } catch { setImportMsg('Parse error.'); }
+        } else {
+          setImportMsg('Invalid file.');
+        }
+      } catch {
+        setImportMsg('Parse error.');
+      }
       setTimeout(() => setImportMsg(''), 3000);
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   if (showSRSDrill) {
@@ -3484,11 +3822,11 @@ function AnalyticsHub({ progress, fourColor, onDrillLeak, onResolveSRS, onImport
 }
 
 /* ============================================================================
-   16. MAIN APP SHELL (DESKTOP TOP NAV + MOBILE STICKY BOTTOM NAV & SHEET)
+16. MAIN APP SHELL (DESKTOP TOP NAV + MOBILE STICKY BOTTOM NAV & SHEET)
    ============================================================================ */
 
 export default function App() {
-  const [mode, setMode] = useState('postflop'); // Start on upgraded Postflop Lab
+  const [mode, setMode] = useState('postflop');
   const [variant, setVariant] = useState('NLH');
   const [fourColor, setFourColor] = useState(true);
   const [soundOn, setSoundOn] = useState(true);
@@ -3498,20 +3836,7 @@ export default function App() {
   const [progress, setProgress] = useState(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('felt_labs_progress_v2');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        const today = getUTCDateString();
-        const sameDay = parsed.dailyHandsDate === today;
-        return {
-          ...DEFAULT_PROGRESS,
-          ...parsed,
-          dailyHandsDate: today,
-          dailyHandsCount: sameDay ? parsed.dailyHandsCount || 0 : 0,
-          skills: { ...DEFAULT_PROGRESS.skills, ...parsed.skills },
-          leaks: { ...DEFAULT_PROGRESS.leaks, ...parsed.leaks },
-          srsQueue: Array.isArray(parsed.srsQueue) ? parsed.srsQueue : [],
-        };
-      }
+      if (raw) return hydrateProgress(JSON.parse(raw));
     } catch {}
     return DEFAULT_PROGRESS;
   });
@@ -3529,24 +3854,20 @@ export default function App() {
     return () => clearTimeout(t);
   }, [tiltBreathSec]);
 
-  // Global keyboard shortcut: V toggles NLH / PLO
+  // Global keyboard shortcut: V toggles NLH / PLO (ignores Ctrl/Cmd/Alt)
   useEffect(() => {
     const onKey = (e) => {
-      if (e.target.tagName === 'INPUT') return;
+      if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.toLowerCase() === 'v') setVariant((v) => (v === 'NLH' ? 'PLO' : 'NLH'));
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const dueSRSCount = useMemo(() => {
-    const now = Date.now();
-    return progress.srsQueue.filter((x) => x.nextDue <= now).length;
-  }, [progress.srsQueue]);
-
+  const dueSRSCount = progress.srsQueue.filter((x) => x.nextDue <= Date.now()).length;
   const rank = getRankTier(progress.pokerIQ);
 
-  const handleRecordDecision = useCallback(({ skillKey, evLoss, leakCategory, mode: m }) => {
+  const handleRecordDecision = useCallback(({ skillKey, extraSkillKey, evLoss, leakCategory, mode: m }) => {
     setProgress((prev) => {
       const isOptimal = evLoss === 0;
       const isBlunder = evLoss > 1.25;
@@ -3555,8 +3876,11 @@ export default function App() {
       const today = getUTCDateString();
 
       const nextSkills = { ...prev.skills };
-      if (nextSkills[skillKey] !== undefined) {
+      if (skillKey && nextSkills[skillKey] !== undefined) {
         nextSkills[skillKey] = Math.max(10, Math.min(100, nextSkills[skillKey] + (isOptimal ? 2.5 : -3)));
+      }
+      if (extraSkillKey && extraSkillKey !== skillKey && nextSkills[extraSkillKey] !== undefined) {
+        nextSkills[extraSkillKey] = Math.max(10, Math.min(100, nextSkills[extraSkillKey] + (isOptimal ? 1.5 : -2)));
       }
       if (prev.lastWasMistake) {
         nextSkills.tilt = Math.max(10, Math.min(100, nextSkills.tilt + (isOptimal ? 3.5 : -4)));
@@ -3598,26 +3922,42 @@ export default function App() {
 
   const handleResolveSRS = useCallback((id, isCorrect) => {
     const intervals = { 1: 0, 2: 86400000, 3: 259200000, 4: 604800000 };
-    setProgress((prev) => ({
-      ...prev,
-      srsQueue: prev.srsQueue
-        .map((item) => {
-          if (item.id !== id) return item;
-          if (!isCorrect) return { ...item, box: 1, nextDue: Date.now() + 5000 };
-          const nextBox = item.box + 1;
-          if (nextBox > 4) return null;
-          return { ...item, box: nextBox, nextDue: Date.now() + intervals[nextBox] };
-        })
-        .filter(Boolean),
-    }));
+    setProgress((prev) => {
+      if (!isCorrect) {
+        const missed = prev.srsQueue.find((item) => item.id === id);
+        if (!missed) return prev;
+        const rest = prev.srsQueue.filter((item) => item.id !== id);
+        return {
+          ...prev,
+          srsQueue: [...rest, { ...missed, box: 1, nextDue: Date.now() }],
+        };
+      }
+      return {
+        ...prev,
+        srsQueue: prev.srsQueue
+          .map((item) => {
+            if (item.id !== id) return item;
+            const nextBox = item.box + 1;
+            if (nextBox > 4) return null;
+            return { ...item, box: nextBox, nextDue: Date.now() + intervals[nextBox] };
+          })
+          .filter(Boolean),
+      };
+    });
   }, []);
 
   const handleCompleteDaily = useCallback((dateStr, resArr) => {
     setProgress((prev) => {
       if (prev.daily.completedByDate[dateStr]) return prev;
+      const yesterday = getYesterdayUTCDateString(dateStr);
+      const nextStreak = prev.daily.lastCompletedDate === yesterday ? prev.daily.streak + 1 : 1;
       return {
         ...prev,
-        daily: { streak: prev.daily.streak + 1, lastCompletedDate: dateStr, completedByDate: { ...prev.daily.completedByDate, [dateStr]: resArr } },
+        daily: {
+          streak: nextStreak,
+          lastCompletedDate: dateStr,
+          completedByDate: { ...prev.daily.completedByDate, [dateStr]: resArr },
+        },
       };
     });
   }, []);
@@ -3711,7 +4051,7 @@ export default function App() {
                   <Icon className="w-3.5 h-3.5" />
                   {item.label}
                   {item.badge > 0 && (
-                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${active ? 'bg-slate-950 text-amber-400' : 'bg-amber-500 text-slate-950'}`}>
+                    <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold leading-none ${active ? 'bg-slate-950 text-amber-400' : 'bg-amber-500 text-slate-950'}`}>
                       {item.badge}
                     </span>
                   )}
@@ -3734,12 +4074,17 @@ export default function App() {
           </div>
         )}
 
-        {/* Tilt Guard Banner (3+ consecutive mistakes) */}
-        {progress.consecutiveMistakes >= 3 && (
+        {/* Tilt Guard Banner (stays mounted during 5s breathing timer) */}
+        {(progress.consecutiveMistakes >= 3 || tiltBreathSec > 0) && (
           <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-rose-200">
               <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-              <span><strong>Tilt Guard:</strong> {progress.consecutiveMistakes} consecutive mistakes detected. Take a 5s breath reset?</span>
+              <span>
+                <strong>Tilt Guard:</strong>{' '}
+                {tiltBreathSec > 0
+                  ? 'Resetting focus — slow inhale, slow exhale.'
+                  : `${progress.consecutiveMistakes} consecutive mistakes detected. Take a 5s breath reset?`}
+              </span>
             </div>
             {tiltBreathSec > 0 ? (
               <span className="px-3 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-mono text-xs font-bold flex items-center gap-1.5">
@@ -3771,8 +4116,14 @@ export default function App() {
             fourColor={fourColor}
             onDrillLeak={(leak) => { if (leak.variant) setVariant(leak.variant); selectMode(leak.mode || 'postflop'); }}
             onResolveSRS={handleResolveSRS}
-            onImportProgress={(p) => setProgress(p)}
-            onResetProgress={() => setProgress(DEFAULT_PROGRESS)}
+            onImportProgress={(p) => setProgress(hydrateProgress(p))}
+            onResetProgress={() =>
+              setProgress({
+                ...DEFAULT_PROGRESS,
+                dailyHandsDate: getUTCDateString(),
+                eloHistory: [{ ts: Date.now(), elo: 1200, mode: 'start' }],
+              })
+            }
           />
         )}
       </main>
