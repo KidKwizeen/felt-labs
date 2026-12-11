@@ -3957,6 +3957,8 @@ function getBotHandStrength(variant, hole, board) {
 function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLockChange }) {
   const [botKey, setBotKey] = useState('gto');
   const [queuedBotKey, setQueuedBotKey] = useState(null);
+  const [posMode, setPosMode] = useState('alt'); // 'alt' | 'btn' | 'bb'
+  const heroIsBtnRef = useRef(true);
   const [showHud, setShowHud] = useState(true);
   const [equity, setEquity] = useState(null);
   const [hand, setHand] = useState(null);
@@ -3965,27 +3967,87 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
   const r1 = (n) => Math.round(n * 10) / 10;
 
   const dealHand = useCallback(
-    (overrideBotKey = null) => {
+    (overrideBotKey = null, overrideHeroIsBtn = null) => {
       const targetKey = overrideBotKey || botKey;
       const targetBot = BOT_PROFILES[targetKey];
+      const heroIsBtn =
+        typeof overrideHeroIsBtn === 'boolean' ? overrideHeroIsBtn : heroIsBtnRef.current;
+      heroIsBtnRef.current = heroIsBtn;
+
       soundEngine.playCard();
       setEquity(null);
       const deck = shuffleDeck(createDeck());
       const n = variant === 'PLO' ? 4 : 2;
-      setHand({
-        variant,
-        street: 0,
-        heroHole: deck.slice(0, n),
-        botHole: deck.slice(n, n * 2),
-        fullBoard: deck.slice(n * 2, n * 2 + 5),
-        pot: 3,
-        heroStack: 99,
-        botStack: 98,
-        toCall: 1,
-        status: 'playing',
-        message: `Preflop: Blinds 1bb/2bb. ${targetBot.name} posts 2bb.`,
-        replay: [],
-      });
+      const heroHole = deck.slice(0, n);
+      const botHole = deck.slice(n, n * 2);
+      const fullBoard = deck.slice(n * 2, n * 2 + 5);
+
+      if (heroIsBtn) {
+        setHand({
+          variant,
+          heroIsBtn: true,
+          botActedOnStreet: false,
+          street: 0,
+          heroHole,
+          botHole,
+          fullBoard,
+          pot: 3,
+          heroStack: 99,
+          botStack: 98,
+          toCall: 1,
+          status: 'playing',
+          message: `Preflop: Blinds 1bb/2bb. You post 1bb (BTN/SB), ${targetBot.name} posts 2bb (BB).`,
+          replay: [],
+        });
+      } else {
+        const preStrength = getBotHandStrength(variant, botHole, []);
+        const botOpens =
+          targetKey === 'lag'
+            ? preStrength >= 0.30 || Math.random() < 0.65
+            : targetKey === 'nit'
+            ? preStrength >= 0.56
+            : targetKey === 'station'
+            ? preStrength >= 0.64
+            : preStrength >= 0.42 || Math.random() < 0.35;
+
+        if (botOpens) {
+          // Villain (BTN/SB) posts 1bb and raises to 6bb (5bb additional); Hero (BB) posted 2bb -> 4bb to call
+          setHand({
+            variant,
+            heroIsBtn: false,
+            botActedOnStreet: true,
+            street: 0,
+            heroHole,
+            botHole,
+            fullBoard,
+            pot: 8,
+            heroStack: 98,
+            botStack: 94,
+            toCall: 4,
+            status: 'playing',
+            message: `Preflop: ${targetBot.name} (BTN/SB) raises to 6bb. Action on you in BB (4bb to call).`,
+            replay: [],
+          });
+        } else {
+          // Villain (BTN/SB) completes 1bb to 2bb; Hero (BB) has option
+          setHand({
+            variant,
+            heroIsBtn: false,
+            botActedOnStreet: true,
+            street: 0,
+            heroHole,
+            botHole,
+            fullBoard,
+            pot: 4,
+            heroStack: 98,
+            botStack: 98,
+            toCall: 0,
+            status: 'playing',
+            message: `Preflop: ${targetBot.name} (BTN/SB) completes 2bb. Your option in BB.`,
+            replay: [],
+          });
+        }
+      }
     },
     [variant, botKey]
   );
@@ -4011,13 +4073,26 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
     }
   };
 
+  const handleSelectPosMode = (nextMode) => {
+    setPosMode(nextMode);
+    if (isHandInProgress) return;
+    if (nextMode === 'btn' && (!hand || !hand.heroIsBtn || hand.status !== 'playing')) {
+      dealHand(null, true);
+    } else if (nextMode === 'bb' && (!hand || hand.heroIsBtn || hand.status !== 'playing')) {
+      dealHand(null, false);
+    }
+  };
+
   const handleNextHand = () => {
+    const nextIsBtn =
+      posMode === 'btn' ? true : posMode === 'bb' ? false : !(hand?.heroIsBtn ?? true);
+    heroIsBtnRef.current = nextIsBtn;
     if (queuedBotKey && queuedBotKey !== botKey) {
       const next = queuedBotKey;
       setQueuedBotKey(null);
       setBotKey(next);
     } else {
-      dealHand();
+      dealHand(null, nextIsBtn);
     }
   };
 
@@ -4061,7 +4136,16 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
   // Deduplicated raise/bet sizing buttons with exact bb labels
   const betOptions = useMemo(() => {
     if (!hand || !canRaise) return [];
-    const minRaise = r1(Math.min(maxBet, hand.toCall > 0 ? (hand.street === 0 ? hand.toCall + 2 : hand.toCall * 2) : 2));
+    const minRaise = r1(
+      Math.min(
+        maxBet,
+        hand.toCall > 0
+          ? hand.street === 0
+            ? Math.max(hand.toCall + 2, hand.toCall * 2)
+            : hand.toCall * 2
+          : 2
+      )
+    );
     const potAfterCall = hand.pot + hand.toCall;
     const candidates = [
       { type: '33', tag: '33%', amt: r1(Math.min(maxBet, Math.max(minRaise, hand.toCall + Math.round(potAfterCall * 0.33)))), cls: 'bg-emerald-600/90 hover:bg-emerald-500 text-slate-950' },
@@ -4078,6 +4162,8 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
     if (!hand || hand.status !== 'playing') return;
     const streetNames = ['Preflop', 'Flop', 'Turn', 'River'];
     const stName = streetNames[hand.street];
+    const villainSeatTag = hand.heroIsBtn ? 'BB' : 'BTN/SB';
+    const heroSeatTag = hand.heroIsBtn ? 'BTN/SB' : 'BB';
 
     if (type === 'fold') {
       if (hand.toCall === 0) return;
@@ -4086,13 +4172,18 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
       const evDelta = equity === null ? 0 : equity > 45 ? -1.8 : 0;
       const advice = equity === null ? 'Equity pending.' : equity > 45 ? `Folded with ~${equity}% equity.` : 'Disciplined fold.';
       const replay = [...hand.replay, { street: stName, action: 'Fold', evDelta, advice }];
-      setHand({ ...hand, status: 'lost', message: `You folded. ${bot.name} wins ${hand.pot}bb.`, replay });
+      setHand({ ...hand, status: 'lost', message: `You folded (${heroSeatTag}). ${bot.name} (${villainSeatTag}) wins ${hand.pot}bb.`, replay });
       onRecordArenaHand(r1(hand.heroStack - 100));
       return;
     }
 
     soundEngine.playChip();
     triggerHaptic(14);
+
+    const isOopFirstCheck =
+      type === 'call' && hand.toCall === 0 && !hand.heroIsBtn && hand.street > 0 && !hand.botActedOnStreet;
+    const isCheckRaise =
+      type !== 'call' && hand.toCall > 0 && !hand.heroIsBtn && hand.street > 0 && hand.botActedOnStreet;
 
     let betSize = 0;
     let actionLabel = 'Check/Call';
@@ -4101,29 +4192,66 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
       actionLabel = hand.toCall > 0 ? `Call ${betSize}bb` : 'Check';
     } else {
       betSize = explicitAmt ?? maxBet;
-      if (type === '33') actionLabel = hand.toCall > 0 ? `Raise (${betSize}bb)` : `Bet 33% (${betSize}bb)`;
+      if (isCheckRaise) actionLabel = `Check-Raise (${betSize}bb)`;
+      else if (type === '33') actionLabel = hand.toCall > 0 ? `Raise (${betSize}bb)` : `Bet 33% (${betSize}bb)`;
       else if (type === '66') actionLabel = hand.toCall > 0 ? `Raise 66% (${betSize}bb)` : `Bet 66% (${betSize}bb)`;
       else if (type === 'pot') actionLabel = `Pot (${betSize}bb)`;
       else actionLabel = hand.variant === 'PLO' ? `Max Pot (${betSize}bb)` : `All-In (${betSize}bb)`;
     }
+
+    const missedValueCheck =
+      type === 'call' &&
+      equity !== null &&
+      (isOopFirstCheck ? hand.street === 3 && equity > 78 && bot.key !== 'lag' : equity > 72);
 
     const evDelta =
       equity === null
         ? 0
         : (type === 'pot' || type === 'jam') && equity < 35
         ? -1.35
-        : type === 'call' && equity > 72
+        : missedValueCheck
         ? -0.65
         : 0;
     const advice =
       equity === null
         ? 'Equity pending.'
         : evDelta === 0
-        ? 'Solid equity-aligned sizing.'
+        ? isOopFirstCheck
+          ? 'Standard OOP check in flow.'
+          : 'Solid equity-aligned sizing.'
         : type === 'call'
         ? `Missed thin value (${equity}% eq).`
         : `Over-sized with ${equity}% equity.`;
     const newReplay = [...hand.replay, { street: stName, action: actionLabel, evDelta, advice }];
+
+    // If Hero (BB, OOP) checks first on a postflop street, Villain (BTN/SB, IP) now acts on this street
+    if (isOopFirstCheck) {
+      const curBotStrength = getBotHandStrength(hand.variant, hand.botHole, visibleBoard);
+      const baseStabProb = curBotStrength >= 0.72 ? 0.80 : curBotStrength >= 0.48 ? 0.40 : bot.bluffRate;
+      const styleMod = bot.key === 'lag' ? 0.16 : bot.key === 'station' ? -0.10 : 0;
+      const botBets = Math.random() < Math.max(0.08, Math.min(0.92, baseStabProb + styleMod));
+      const stabFrac = curBotStrength >= 0.72 ? 0.66 : 0.5;
+      const rawStab = Math.max(2, Math.round(hand.pot * stabFrac));
+      const maxBotStab =
+        hand.variant === 'PLO'
+          ? Math.min(hand.botStack, hand.heroStack, hand.pot)
+          : Math.min(hand.botStack, hand.heroStack);
+      const botStabAmt = botBets ? r1(Math.min(maxBotStab, rawStab)) : 0;
+
+      if (botStabAmt > 0) {
+        setHand({
+          ...hand,
+          pot: r1(hand.pot + botStabAmt),
+          botStack: r1(hand.botStack - botStabAmt),
+          toCall: botStabAmt,
+          botActedOnStreet: true,
+          message: `${bot.name} (${villainSeatTag}) bets ${botStabAmt}bb on the ${stName}. Action back on you (${heroSeatTag}).`,
+          replay: newReplay,
+        });
+        return;
+      }
+      // Otherwise Villain checks back IP -> fall through to street advance / showdown
+    }
 
     const botStrength = getBotHandStrength(hand.variant, hand.botHole, visibleBoard);
     const foldThreshold = betSize >= hand.pot * 0.75 ? 0.44 : 0.34;
@@ -4138,7 +4266,7 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
         pot: wonPot,
         heroStack: finalHeroStack,
         status: 'won',
-        message: `${bot.name} folds! You win ${wonPot}bb.`,
+        message: `${bot.name} (${villainSeatTag}) folds! You win ${wonPot}bb.`,
         replay: newReplay,
       });
       onRecordArenaHand(r1(finalHeroStack - 100));
@@ -4188,6 +4316,29 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
     }
 
     const nextStreet = hand.street + 1;
+
+    // When Hero is BB (OOP), Hero acts FIRST on the next street
+    if (!hand.heroIsBtn) {
+      const actionPrefix = isOopFirstCheck
+        ? `${bot.name} (${villainSeatTag}) checks back the ${stName}. `
+        : betSize > hand.toCall
+        ? `${bot.name} (${villainSeatTag}) calls. `
+        : '';
+      setHand({
+        ...hand,
+        street: nextStreet,
+        pot: nextPot,
+        heroStack: nextHeroStack,
+        botStack: nextBotStack,
+        toCall: 0,
+        botActedOnStreet: false,
+        message: `${actionPrefix}${streetNames[nextStreet]}: Action on you first (BB · OOP).`,
+        replay: newReplay,
+      });
+      return;
+    }
+
+    // When Hero is BTN/SB (IP), Villain (BB, OOP) acts FIRST on the next street
     const nextBoard =
       nextStreet === 1
         ? hand.fullBoard.slice(0, 3)
@@ -4213,15 +4364,20 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
       heroStack: nextHeroStack,
       botStack: r1(nextBotStack - botLeadAmt),
       toCall: botLeadAmt,
+      botActedOnStreet: true,
       message:
         botLeadAmt > 0
-          ? `${bot.name} bets ${botLeadAmt}bb on the ${streetNames[nextStreet]}.`
-          : `${bot.name} checks the ${streetNames[nextStreet]}.`,
+          ? `${bot.name} (${villainSeatTag}) bets ${botLeadAmt}bb on the ${streetNames[nextStreet]}.`
+          : `${bot.name} (${villainSeatTag}) checks the ${streetNames[nextStreet]}. Action on you (${heroSeatTag}).`,
       replay: newReplay,
     });
   };
 
   if (!hand) return null;
+
+  const heroPosLabel = hand.heroIsBtn ? 'BTN / SB' : 'BB';
+  const villainPosLabel = hand.heroIsBtn ? 'BB' : 'BTN / SB';
+  const streetBadgeLabel = ['PREFLOP', 'FLOP', 'TURN', 'RIVER', 'SHOWDOWN'][hand.street] || 'HAND';
 
   const betGridCols =
     betOptions.length <= 1
@@ -4258,7 +4414,34 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
             );
           })}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[11px] font-mono">
+            <span className="px-1.5 text-slate-400">Pos:</span>
+            {[
+              { id: 'alt', label: 'Alt' },
+              { id: 'btn', label: 'BTN' },
+              { id: 'bb', label: 'BB' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                onClick={() => handleSelectPosMode(opt.id)}
+                title={
+                  opt.id === 'alt'
+                    ? 'Alternate button every hand'
+                    : opt.id === 'btn'
+                    ? 'Play on Button / Small Blind (IP)'
+                    : 'Play in Big Blind (OOP)'
+                }
+                className={`px-2 py-1 rounded-md font-bold transition ${
+                  posMode === opt.id
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <span className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-300 tabular-nums">
             {arenaStats.handsPlayed}H · <strong className={arenaStats.netBB >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{arenaStats.netBB >= 0 ? '+' : ''}{arenaStats.netBB}bb</strong>
           </span>
@@ -4272,16 +4455,41 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
       </div>
 
       <div className="bg-[radial-gradient(ellipse_at_center,#064E3B_0%,#022C22_100%)] border-2 border-emerald-800/60 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-5">
-        {/* Villain */}
-        <div className="flex items-center justify-between gap-2 bg-slate-950/65 border border-emerald-900/60 rounded-xl p-2.5">
-          <div>
-            <div className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5">
-              {bot.name}
-              <span className="font-mono text-[10px] text-emerald-400">VPIP {bot.vpip} · FCB {bot.foldToCb}</span>
+        {/* Villain Seat & Position */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/65 border border-emerald-900/60 rounded-xl p-2.5">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!hand.heroIsBtn && (
+                <span
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-black shadow ring-2 ring-amber-200/60 shrink-0"
+                  title="Villain has the Dealer Button"
+                >
+                  D
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-xs font-bold text-white">
+                VILLAIN: {villainPosLabel}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+                  !hand.heroIsBtn
+                    ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                    : 'bg-slate-800 border-slate-600 text-slate-300'
+                }`}
+              >
+                {!hand.heroIsBtn ? 'IP (In Position)' : 'OOP (Out of Position)'}
+              </span>
+              <span className={`px-2 py-0.5 rounded border text-[11px] font-bold flex items-center gap-1 ${bot.badgeClass}`}>
+                <ArchetypeIcon styleKey={bot.key} className="w-3 h-3" />
+                {bot.name}
+              </span>
+              <span className="font-mono text-[10px] text-emerald-400">
+                VPIP {bot.vpip} · FCB {bot.foldToCb}
+              </span>
             </div>
             <div className="text-[11px] text-slate-400">{bot.desc}</div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
             <div className="flex gap-1">
               {hand.botHole.map((c, i) => <PlayingCard key={i} card={c} fourColor={fourColor} size="xs" faceDown={hand.status === 'playing' || hand.street < 4} />)}
             </div>
@@ -4291,8 +4499,9 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
 
         {/* Pot & Board */}
         <div className="text-center space-y-2.5">
-          <div className="inline-flex items-center gap-2.5 px-3.5 py-1 rounded-full bg-slate-950/80 border border-amber-500/40 font-mono text-xs sm:text-sm tabular-nums">
-            <span className="text-amber-400 font-bold">POT: {hand.pot}bb</span>
+          <div className="inline-flex flex-wrap items-center justify-center gap-2.5 px-3.5 py-1 rounded-full bg-slate-950/80 border border-amber-500/40 font-mono text-xs sm:text-sm tabular-nums">
+            <span className="text-emerald-300 font-bold">{streetBadgeLabel}</span>
+            <span className="text-amber-400 font-bold border-l border-slate-700 pl-2.5">POT: {hand.pot}bb</span>
             {hand.variant === 'PLO' && <span className="text-emerald-300 border-l border-slate-700 pl-2.5">PLO Max: {maxBet}bb</span>}
           </div>
           <div className="flex justify-center gap-1 sm:gap-2 min-h-[74px] items-center">
@@ -4305,8 +4514,35 @@ function BotArena({ variant, fourColor, arenaStats, onRecordArenaHand, onHandLoc
           <div className="text-xs sm:text-sm font-medium text-emerald-100">{hand.message}</div>
         </div>
 
-        {/* Hero */}
+        {/* Hero Seat & Position */}
         <div className="flex flex-col items-center gap-2">
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            {hand.heroIsBtn && (
+              <span
+                className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-black shadow ring-2 ring-amber-200/60 shrink-0"
+                title="You have the Dealer Button"
+              >
+                D
+              </span>
+            )}
+            <span className="px-2.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 font-mono text-xs font-bold text-amber-300">
+              YOU: {heroPosLabel}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+                hand.heroIsBtn
+                  ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                  : 'bg-rose-500/20 border-rose-400/40 text-rose-300'
+              }`}
+            >
+              {hand.heroIsBtn ? 'IP (In Position)' : 'OOP (Out of Position)'}
+            </span>
+            {hand.status === 'playing' && hand.toCall > 0 && (
+              <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/45 font-mono text-[10px] font-bold text-rose-300 tabular-nums">
+                TO CALL: {Math.min(hand.heroStack, hand.toCall)}bb
+              </span>
+            )}
+          </div>
           <div className="flex gap-1.5 sm:gap-2">
             {hand.heroHole.map((c) => <PlayingCard key={c.id} card={c} fourColor={fourColor} size="md" />)}
           </div>
