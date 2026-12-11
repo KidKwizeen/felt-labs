@@ -626,60 +626,668 @@ function scoreNLHCanonical(r1Desc, r2Desc, suited) {
   return Math.max(5, Math.min(99, Math.round(score)));
 }
 
-function getNLHGTOAction(r1Desc, r2Desc, position, scenario, stackDepth) {
+function formatBBAmount(val) {
+  const n = Number(val);
+  return Number.isInteger(n) ? `${n}` : n.toFixed(1);
+}
+
+function getValidVillainPositions(heroPos) {
+  const idx = PREFLOP_ORDER.indexOf(heroPos);
+  return idx > 0 ? PREFLOP_ORDER.slice(0, idx) : [];
+}
+
+function getStandardOpenSize(openerPos, stackDepth) {
+  if (stackDepth === '20bb') return 2;
+  if (stackDepth === '40bb') return openerPos === 'SB' ? 2.5 : 2.2;
+  return openerPos === 'SB' ? 3 : 2.5;
+}
+
+function getPreflopSizingInfo(heroPos, villainPos, scenario, stackDepth) {
+  if (scenario === 'RFI') {
+    const openSize = getStandardOpenSize(heroPos, stackDepth);
+    const openStr = `${formatBBAmount(openSize)}bb`;
+    return {
+      isRFI: true,
+      heroPos,
+      villainPos: null,
+      heroIsIP: heroPos === 'BTN',
+      openSize,
+      openStr,
+      callAdditional: 0,
+      threeBetSize: 0,
+      threeBetStr: '',
+      isJam: false,
+      actionSubLabels: {
+        Fold: null,
+        Raise: openStr,
+      },
+      actionDisplayLabels: {
+        Fold: 'Fold',
+        Raise: `Raise ${openStr}`,
+      },
+    };
+  }
+
+  const validVillains = getValidVillainPositions(heroPos);
+  const resolvedVillain = validVillains.includes(villainPos)
+    ? villainPos
+    : validVillains[validVillains.length - 1] || 'UTG';
+  const openSize = getStandardOpenSize(resolvedVillain, stackDepth);
+  const openStr = `${formatBBAmount(openSize)}bb`;
+  const heroPosted = heroPos === 'BB' ? 1 : heroPos === 'SB' ? 0.5 : 0;
+  const callAdditional = Number(Math.max(0, openSize - heroPosted).toFixed(1));
+  const heroIsIP = POSTFLOP_ORDER.indexOf(heroPos) > POSTFLOP_ORDER.indexOf(resolvedVillain);
+
+  let threeBetSize = 7.5;
+  let isJam = false;
+  if (stackDepth === '20bb') {
+    threeBetSize = 20;
+    isJam = true;
+  } else if (stackDepth === '40bb') {
+    threeBetSize = heroIsIP ? (resolvedVillain === 'SB' ? 7.5 : 6.5) : 8.5;
+  } else {
+    if (heroIsIP) threeBetSize = resolvedVillain === 'SB' ? 9 : 7.5;
+    else if (heroPos === 'SB') threeBetSize = 10;
+    else threeBetSize = 11;
+  }
+  const threeBetStr = isJam ? '20bb Jam' : `${formatBBAmount(threeBetSize)}bb`;
+
+  return {
+    isRFI: false,
+    heroPos,
+    villainPos: resolvedVillain,
+    heroIsIP,
+    openSize,
+    openStr,
+    callAdditional,
+    threeBetSize,
+    threeBetStr,
+    isJam,
+    actionSubLabels: {
+      Fold: null,
+      Call: openStr,
+      '3-Bet': threeBetStr,
+    },
+    actionDisplayLabels: {
+      Fold: 'Fold',
+      Call: `Call ${openStr}`,
+      '3-Bet': isJam ? '3-Bet Jam (20bb)' : `3-Bet ${threeBetStr}`,
+    },
+  };
+}
+
+function expandPreflopRange(notation) {
+  const out = new Set();
+  if (!notation) return out;
+  const tokens = notation.split(',').map((t) => t.trim()).filter(Boolean);
+  for (const tok of tokens) {
+    let m;
+    if ((m = /^([AKQJT98765432])\1\+$/.exec(tok))) {
+      const start = RANK_DESC.indexOf(m[1]);
+      for (let i = 0; i <= start; i++) out.add(`${RANK_DESC[i]}${RANK_DESC[i]}`);
+    } else if ((m = /^([AKQJT98765432])\1-([AKQJT98765432])\2$/.exec(tok))) {
+      const a = RANK_DESC.indexOf(m[1]);
+      const b = RANK_DESC.indexOf(m[2]);
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) out.add(`${RANK_DESC[i]}${RANK_DESC[i]}`);
+    } else if ((m = /^([AKQJT98765432])\1$/.exec(tok))) {
+      out.add(tok);
+    } else if ((m = /^([AKQJT98765432])([AKQJT98765432])([so])\+$/.exec(tok))) {
+      const hi = RANK_DESC.indexOf(m[1]);
+      const lo = RANK_DESC.indexOf(m[2]);
+      for (let j = hi + 1; j <= lo; j++) out.add(`${RANK_DESC[hi]}${RANK_DESC[j]}${m[3]}`);
+    } else if ((m = /^([AKQJT98765432])([AKQJT98765432])([so])-([AKQJT98765432])([AKQJT98765432])\3$/.exec(tok))) {
+      const h1 = RANK_DESC.indexOf(m[1]);
+      const l1 = RANK_DESC.indexOf(m[2]);
+      const suf = m[3];
+      const h2 = RANK_DESC.indexOf(m[4]);
+      const l2 = RANK_DESC.indexOf(m[5]);
+      if (h1 === h2) {
+        for (let j = Math.min(l1, l2); j <= Math.max(l1, l2); j++) {
+          if (j > h1) out.add(`${RANK_DESC[h1]}${RANK_DESC[j]}${suf}`);
+        }
+      } else if (l1 - h1 === l2 - h2) {
+        const gap = l1 - h1;
+        for (let h = Math.min(h1, h2); h <= Math.max(h1, h2); h++) {
+          if (h + gap < 13) out.add(`${RANK_DESC[h]}${RANK_DESC[h + gap]}${suf}`);
+        }
+      }
+    } else if ((m = /^([AKQJT98765432])([AKQJT98765432])([so])$/.exec(tok))) {
+      const i1 = RANK_DESC.indexOf(m[1]);
+      const i2 = RANK_DESC.indexOf(m[2]);
+      const hi = Math.min(i1, i2);
+      const lo = Math.max(i1, i2);
+      if (hi !== lo) out.add(`${RANK_DESC[hi]}${RANK_DESC[lo]}${m[3]}`);
+    }
+  }
+  return out;
+}
+
+const NLH_RFI_RANGE_SPECS = {
+  '100bb': {
+    UTG: { pure: '66+,ATs+,A5s-A4s,KTs+,QTs+,JTs,T9s,AQo+,KQo', mixed: '55,A9s-A8s,A3s,K9s,Q9s,J9s,98s,87s,AJo' },
+    HJ: { pure: '55+,A8s+,A5s-A3s,K9s+,Q9s+,J9s+,T9s,98s,87s,AJo+,KQo', mixed: '44-33,A7s-A6s,A2s,K8s,T8s,76s,65s,ATo,KJo' },
+    CO: { pure: '33+,A2s+,K7s+,Q8s+,J8s+,T8s+,97s+,87s,76s,65s,ATo+,KTo+,QJo', mixed: '22,K6s-K5s,Q7s,86s,54s,A9o,K9o,QTo,JTo' },
+    BTN: { pure: '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A7o+,A5o,K9o+,Q9o+,J9o+,T9o', mixed: 'Q3s-Q2s,J5s-J4s,T5s,95s,84s,74s,63s,53s,43s,A6o,A4o-A2o,K8o,Q8o,J8o,T8o,98o' },
+    SB: { pure: '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A8o+,A5o,K9o+,Q9o+,J9o+,T9o', mixed: 'Q3s-Q2s,J5s,T5s,95s,74s,53s,43s,A7o-A6o,A4o,K8o,Q8o,J8o,98o' },
+  },
+  '40bb': {
+    UTG: { pure: '66+,A9s+,A5s-A4s,KTs+,QTs+,JTs,T9s,AQo+,KQo', mixed: '55,A8s,K9s,Q9s,J9s,98s,AJo' },
+    HJ: { pure: '55+,A7s+,A5s-A3s,K9s+,Q9s+,J9s+,T9s,98s,AJo+,KQo', mixed: '44,A6s,A2s,K8s,T8s,87s,76s,ATo,KJo' },
+    CO: { pure: '33+,A2s+,K6s+,Q8s+,J8s+,T8s+,98s,87s,76s,ATo+,KTo+,QTo+,JTo', mixed: '22,K5s-K4s,Q7s,97s,65s,A9o,K9o' },
+    BTN: { pure: '22+,A2s+,K2s+,Q3s+,J6s+,T6s+,96s+,86s+,75s+,65s,54s,A5o+,K8o+,Q9o+,J9o+,T9o', mixed: 'Q2s,J5s-J4s,T5s,95s,85s,74s,64s,53s,A4o-A2o,K7o,Q8o,J8o,T8o,98o' },
+    SB: { pure: '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,86s+,75s+,65s,54s,A7o+,A5o,K9o+,Q9o+,J9o+,T9o', mixed: 'Q3s-Q2s,J5s,T5s,85s,64s,A6o,A4o-A3o,K8o,Q8o,J8o,98o' },
+  },
+  '20bb': {
+    UTG: { pure: '77+,ATs+,A5s,KTs+,QTs+,JTs,AJo+,KQo', mixed: '66,A9s-A8s,A4s,K9s,Q9s,T9s,ATo,KJo' },
+    HJ: { pure: '66+,A8s+,A5s-A4s,K9s+,Q9s+,J9s+,T9s,ATo+,KJo+,QJo', mixed: '55,A7s-A6s,A3s,K8s,Q8s,98s,KTo' },
+    CO: { pure: '44+,A2s+,K7s+,Q8s+,J8s+,T8s+,98s,87s,A9o+,KTo+,QTo+,JTo', mixed: '33-22,K6s-K5s,Q7s,J7s,76s,A8o,K9o,Q9o' },
+    BTN: { pure: '22+,A2s+,K2s+,Q5s+,J7s+,T7s+,97s+,86s+,76s,65s,A4o+,K8o+,Q9o+,J9o+,T9o', mixed: 'Q4s-Q2s,J6s-J5s,T6s,96s,85s,75s,54s,A3o-A2o,K7o,Q8o,J8o,T8o' },
+    SB: { pure: '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,86s+,76s,65s,A3o+,K8o+,Q9o+,J9o+,T9o', mixed: 'Q3s-Q2s,J5s,T5s,95s,85s,75s,54s,A2o,K7o,Q8o,J8o,98o' },
+  },
+};
+
+// Normalized 6-Max GTO Hero vs. Villain RFI (facing a single open-raise) across 100bb, 40bb, 20bb.
+// Shared identically by Drill, 13x13 Study, and Paint Quiz across 3-Bet, Cold-Call, and BB Defense.
+const NLH_VS_RFI_RANGE_SPECS = {
+  '100bb': {
+    HJ_vs_UTG: {
+      threeBet: 'QQ+,AKs,AQs,A5s-A4s,KQs,AKo',
+      mixedThreeBetCall: 'JJ,AJs,AQo',
+      call: 'TT-77,ATs,KJs,QJs,JTs',
+    },
+    CO_vs_UTG: {
+      threeBet: 'QQ+,AKs,AQs,A5s-A4s,KQs,AKo',
+      mixedThreeBetCall: 'JJ,AJs,KJs,T9s,AQo',
+      call: 'TT-66,ATs,QJs,JTs,98s',
+    },
+    CO_vs_HJ: {
+      threeBet: 'JJ+,AJs+,A5s-A3s,KQs,KJs,QJs,T9s,AKo,AQo',
+      mixedThreeBetCall: 'TT,ATs,98s,KQo',
+      call: '99-55,A9s,KTs,QTs,JTs,87s',
+    },
+    BTN_vs_UTG: {
+      threeBet: 'QQ+,AKs,AQs,A5s-A4s,KQs,AKo',
+      mixedThreeBetCall: 'JJ,AJs,T9s,98s,AQo',
+      call: 'TT-55,ATs,A9s,KJs,KTs,QJs,QTs,JTs,87s,76s',
+    },
+    BTN_vs_HJ: {
+      threeBet: 'JJ+,AJs+,A5s-A3s,KQs,KJs,T9s,98s,AKo,AQo',
+      mixedThreeBetCall: 'TT,ATs,QJs,KQo',
+      call: '99-44,A9s-A8s,KTs,QTs,JTs,87s,76s,65s,AJo',
+    },
+    BTN_vs_CO: {
+      threeBet: 'TT+,ATs+,A5s-A2s,KJs+,QJs,JTs,T9s,98s,AKo-AJo,KQo',
+      mixedThreeBetCall: '99,A9s,KTs,QTs,87s,ATo,KJo',
+      call: '88-22,A8s-A6s,K9s,Q9s,J9s,T8s,76s,65s,54s,QJo',
+    },
+    // SB at 100bb: Pure linear 3-Bet-or-Fold strategy (0% Cold-Call across all Villain positions)
+    SB_vs_UTG: {
+      threeBet: '99+,ATs+,A5s,KJs+,QJs,JTs,AKo,AQo',
+      mixedThreeBetFold: '88,A4s,KTs,T9s',
+    },
+    SB_vs_HJ: {
+      threeBet: '88+,ATs+,A5s-A4s,KTs+,QTs+,JTs,T9s,AKo,AQo',
+      mixedThreeBetFold: '77,A9s,A3s,98s,AJo,KQo',
+    },
+    SB_vs_CO: {
+      threeBet: '77+,A9s+,A5s-A3s,KTs+,QTs+,JTs,T9s,98s,AKo-AJo,KQo',
+      mixedThreeBetFold: '66,A8s,A2s,K9s,Q9s,J9s,87s,ATo,KJo',
+    },
+    SB_vs_BTN: {
+      threeBet: '55+,A7s+,A5s-A2s,K9s+,Q9s+,J9s+,T8s+,98s,87s,AKo-ATo,KJo+,QJo',
+      mixedThreeBetFold: '44,A6s,K8s,Q8s,J8s,76s,65s,KTo',
+    },
+    // BB Defense at 100bb: Polarized/Value 3-Bet + Pot-Odds Call closing the action
+    BB_vs_UTG: {
+      threeBet: 'QQ+,AKs,A5s-A4s,AKo',
+      mixedThreeBetCall: 'JJ,AQs,KQs,T9s,87s',
+      call: 'TT-22,AJs-A6s,A3s-A2s,KJs-K8s,QJs-Q9s,JTs-J9s,T8s,98s-97s,76s,65s,54s,AQo-AJo,KQo',
+    },
+    BB_vs_HJ: {
+      threeBet: 'JJ+,AQs+,A5s-A3s,KQs,AKo,AQo',
+      mixedThreeBetCall: 'TT,AJs,T9s,98s,76s',
+      call: '99-22,ATs-A6s,A2s,KJs-K6s,QJs-Q8s,JTs-J8s,T8s,97s,87s-86s,65s,54s,AJo-ATo,KQo-KJo,QJo',
+    },
+    BB_vs_CO: {
+      threeBet: 'TT+,AJs+,A5s-A2s,KJs+,QJs,T9s,98s,87s,AKo,AQo',
+      mixedThreeBetCall: '99,ATs,JTs,76s,AJo,KQo',
+      call: '88-22,A9s-A6s,KTs-K4s,QTs-Q6s,J9s-J7s,T8s-T7s,97s-96s,86s,75s,65s-64s,54s,43s,ATo-A9o,KJo-KTo,QJo-QTo,JTo',
+    },
+    BB_vs_BTN: {
+      threeBet: '99+,ATs+,A5s-A2s,KJs+,QJs,JTs,T9s,98s,87s,76s,AKo-AJo,KQo',
+      mixedThreeBetCall: '88,KTs,QTs,65s,ATo,KJo',
+      call: '77-22,A9s-A6s,K9s-K2s,Q9s-Q2s,J9s-J5s,T8s-T6s,97s-95s,86s-85s,75s-74s,64s,54s-53s,43s,A9o-A2o,KTo-K7o,QJo-Q8o,JTo-J8o,T9o-T8o,98o,87o',
+    },
+    BB_vs_SB: {
+      threeBet: '88+,A9s+,A5s-A2s,KTs+,QTs+,JTs,T9s,98s,87s,76s,65s,AKo-ATo,KJo+,QJo',
+      mixedThreeBetCall: '77,A8s,K9s,Q9s,J9s,54s,KTo',
+      call: '66-22,A7s-A6s,K8s-K2s,Q8s-Q2s,J8s-J4s,T8s-T5s,97s-95s,86s-84s,75s-74s,64s-63s,53s,43s,A9o-A2o,K9o-K6o,QTo-Q8o,JTo-J8o,T9o-T8o,98o,87o',
+    },
+  },
+  '40bb': {
+    HJ_vs_UTG: {
+      threeBet: 'QQ+,AKs,AQs,A5s-A4s,KQs,AKo,AQo',
+      mixedThreeBetCall: 'JJ,AJs',
+      call: 'TT-88,ATs,KJs,QJs,JTs',
+    },
+    CO_vs_UTG: {
+      threeBet: 'JJ+,AJs+,A5s-A4s,KQs,AKo,AQo',
+      mixedThreeBetCall: 'TT,KJs',
+      call: '99-77,ATs,QJs,JTs,T9s',
+    },
+    CO_vs_HJ: {
+      threeBet: 'TT+,AJs+,A5s-A3s,KJs+,QJs,AKo,AQo',
+      mixedThreeBetCall: '99,ATs,AJo,KQo',
+      call: '88-66,A9s,KTs,QTs,JTs,T9s',
+    },
+    BTN_vs_UTG: {
+      threeBet: 'JJ+,AQs+,A5s-A4s,KQs,AKo,AQo',
+      mixedThreeBetCall: 'TT,AJs',
+      call: '99-66,ATs,KJs,KTs,QJs,JTs,T9s,98s',
+    },
+    BTN_vs_HJ: {
+      threeBet: 'TT+,AJs+,A5s-A3s,KJs+,AKo,AQo',
+      mixedThreeBetCall: '99,ATs,QJs,AJo,KQo',
+      call: '88-55,A9s-A8s,KTs,QTs,JTs,T9s,98s,87s',
+    },
+    BTN_vs_CO: {
+      threeBet: '99+,ATs+,A5s-A2s,KJs+,QJs,AKo-AJo,KQo',
+      mixedThreeBetCall: '88,A9s,KTs,ATo,KJo',
+      call: '77-44,A8s-A6s,K9s,QTs,Q9s,JTs,J9s,T9s,98s,87s,76s,QJo',
+    },
+    SB_vs_UTG: {
+      threeBet: '88+,ATs+,A5s-A4s,KJs+,QJs,AKo,AQo',
+      mixedThreeBetFold: '77,KTs,JTs',
+    },
+    SB_vs_HJ: {
+      threeBet: '77+,ATs+,A5s-A3s,KTs+,QTs+,JTs,AKo,AQo',
+      mixedThreeBetFold: '66,A9s,T9s,AJo,KQo',
+    },
+    SB_vs_CO: {
+      threeBet: '66+,A8s+,A5s-A2s,KTs+,QTs+,JTs,T9s,AKo-AJo,KQo',
+      mixedThreeBetFold: '55,A7s,K9s,Q9s,ATo,KJo',
+    },
+    SB_vs_BTN: {
+      threeBet: '55+,A6s+,A5s-A2s,K9s+,Q9s+,J9s+,T9s,98s,AKo-ATo,KJo+,QJo',
+      mixedThreeBetFold: '44,K8s,T8s,87s,A9o,KTo',
+    },
+    BB_vs_UTG: {
+      threeBet: 'QQ+,AKs,AQs,A5s-A4s,AKo',
+      mixedThreeBetCall: 'JJ,KQs,AQo',
+      call: 'TT-22,AJs-A6s,A3s-A2s,KJs-K7s,QJs-Q8s,JTs-J8s,T9s-T8s,98s,87s,76s,65s,54s,AJo-ATo,KQo-KJo,QJo',
+    },
+    BB_vs_HJ: {
+      threeBet: 'JJ+,AQs+,A5s-A3s,KQs,AKo,AQo',
+      mixedThreeBetCall: 'TT,AJs,KJs',
+      call: '99-22,ATs-A6s,A2s,KTs-K5s,QJs-Q7s,JTs-J8s,T9s-T8s,98s-97s,87s,76s,65s,54s,AJo-A9o,KQo-KTo,QJo-QTo,JTo',
+    },
+    BB_vs_CO: {
+      threeBet: 'TT+,AJs+,A5s-A2s,KJs+,AKo-AJo,KQo',
+      mixedThreeBetCall: '99,ATs,QJs',
+      call: '88-22,A9s-A6s,KTs-K2s,QTs-Q5s,JTs-J7s,T9s-T7s,98s-96s,87s-86s,76s-75s,65s-64s,54s,ATo-A8o,KJo-K9o,QJo-Q9o,JTo-J9o,T9o',
+    },
+    BB_vs_BTN: {
+      threeBet: '88+,ATs+,A5s-A2s,KJs+,QJs,AKo-ATo,KJo+',
+      mixedThreeBetCall: '77,A9s,KTs,QTs,JTs',
+      call: '66-22,A8s-A6s,K9s-K2s,Q9s-Q2s,J9s-J4s,T9s-T5s,98s-95s,87s-85s,76s-74s,65s-64s,54s-53s,43s,A9o-A2o,KTo-K6o,QJo-Q8o,JTo-J8o,T9o-T8o,98o,87o',
+    },
+    BB_vs_SB: {
+      threeBet: '88+,A9s+,A5s-A2s,KTs+,QTs+,JTs,T9s,98s,AKo-ATo,KJo+,QJo',
+      mixedThreeBetCall: '77,A8s,K9s,Q9s,87s,76s,KTo',
+      call: '66-22,A7s-A6s,K8s-K2s,Q8s-Q2s,J9s-J4s,T8s-T5s,97s-95s,86s-84s,75s-74s,65s-63s,54s-53s,43s,A9o-A2o,K9o-K6o,QTo-Q8o,JTo-J8o,T9o-T8o,98o,87o',
+    },
+  },
+  '20bb': {
+    HJ_vs_UTG: {
+      threeBet: '99+,AQs+,A5s,AKo,AQo',
+      mixedThreeBetCall: '88,AJs,KQs',
+      call: 'ATs,KJs,QJs,JTs',
+    },
+    CO_vs_UTG: {
+      threeBet: '88+,AJs+,A5s,KQs,AKo,AQo',
+      mixedThreeBetCall: '77,ATs',
+      call: 'KJs,QJs,JTs',
+    },
+    CO_vs_HJ: {
+      threeBet: '77+,ATs+,A5s-A4s,KQs,AKo,AQo',
+      mixedThreeBetCall: '66,KJs,AJo,KQo',
+      call: 'KTs,QJs,JTs,T9s',
+    },
+    BTN_vs_UTG: {
+      threeBet: '88+,AJs+,A5s,KQs,AKo,AQo',
+      mixedThreeBetCall: '77,ATs',
+      call: '66,KJs,KTs,QJs,JTs,T9s',
+    },
+    BTN_vs_HJ: {
+      threeBet: '77+,ATs+,A5s-A4s,KQs,AKo-AJo',
+      mixedThreeBetCall: '66,KJs,KQo',
+      call: '55,A9s,KTs,QJs,QTs,JTs,T9s',
+    },
+    BTN_vs_CO: {
+      threeBet: '66+,A9s+,A5s-A3s,KJs+,AKo-ATo,KQo',
+      mixedThreeBetCall: '55,A8s,KTs,QJs,KJo',
+      call: '44,A7s-A6s,K9s,QTs,JTs,T9s,98s,QJo',
+    },
+    SB_vs_UTG: {
+      threeBet: '77+,ATs+,A5s,KQs,AKo,AQo',
+      mixedThreeBetFold: '66,A9s,KJs',
+    },
+    SB_vs_HJ: {
+      threeBet: '66+,A9s+,A5s-A4s,KJs+,QJs,AKo-AJo',
+      mixedThreeBetFold: '55,A8s,KTs,KQo',
+    },
+    SB_vs_CO: {
+      threeBet: '44+,A7s+,A5s-A2s,KTs+,QTs+,JTs,AKo-ATo,KQo',
+      mixedThreeBetFold: '33,A6s,K9s,KJo',
+    },
+    SB_vs_BTN: {
+      threeBet: '22+,A2s+,K9s+,QTs+,JTs,AKo-A9o,KTo+,QJo',
+      mixedThreeBetFold: 'K8s,Q9s,J9s,T9s,A8o',
+    },
+    BB_vs_UTG: {
+      threeBet: '99+,AQs+,A5s,AKo,AQo',
+      mixedThreeBetCall: '88,AJs,KQs',
+      call: '77-22,ATs-A6s,A4s-A2s,KJs-K6s,QJs-Q8s,JTs-J8s,T9s-T8s,98s-97s,87s,76s,65s,54s,AJo-ATo,KQo-KJo,QJo',
+    },
+    BB_vs_HJ: {
+      threeBet: '88+,AJs+,A5s-A4s,KQs,AKo,AQo',
+      mixedThreeBetCall: '77,ATs,AJo',
+      call: '66-22,A9s-A6s,A3s-A2s,KJs-K4s,QJs-Q7s,JTs-J7s,T9s-T7s,98s-97s,87s-86s,76s,65s,54s,ATo-A9o,KQo-KTo,QJo-QTo,JTo',
+    },
+    BB_vs_CO: {
+      threeBet: '66+,ATs+,A5s-A3s,KJs+,AKo-AJo,KQo',
+      mixedThreeBetCall: '55,A9s,QJs,ATo',
+      call: '44-22,A8s-A6s,A2s,KTs-K2s,QTs-Q4s,JTs-J6s,T9s-T6s,98s-96s,87s-85s,76s-75s,65s-64s,54s,A9o-A7o,KJo-K9o,QJo-Q9o,JTo-J9o,T9o',
+    },
+    BB_vs_BTN: {
+      threeBet: '55+,A8s+,A5s-A2s,KTs+,QJs,AKo-A9o,KJo+',
+      mixedThreeBetCall: '44,A7s,QTs,JTs,KTo',
+      call: '33-22,A6s,K9s-K2s,Q9s-Q2s,J9s-J3s,T9s-T4s,98s-95s,87s-84s,76s-74s,65s-63s,54s-53s,43s,A8o-A2o,K9o-K5o,QJo-Q7o,JTo-J8o,T9o-T8o,98o,87o',
+    },
+    BB_vs_SB: {
+      threeBet: '55+,A7s+,A5s-A2s,KTs+,QJs,AKo-A8o,KTo+,QJo',
+      mixedThreeBetCall: '44,A6s,QTs,JTs',
+      call: '33-22,K9s-K2s,Q9s-Q2s,J9s-J2s,T9s-T4s,98s-94s,87s-84s,76s-74s,65s-63s,54s-53s,43s,A7o-A2o,K9o-K4o,QTo-Q7o,JTo-J7o,T9o-T8o,98o,87o,76o',
+    },
+  },
+};
+
+const COMPILED_PREFLOP_CACHE = new Map();
+
+function getCompiledRFIEntry(stackDepth, heroPos) {
+  const key = `RFI:${stackDepth}:${heroPos}`;
+  if (COMPILED_PREFLOP_CACHE.has(key)) return COMPILED_PREFLOP_CACHE.get(key);
+  const spec = NLH_RFI_RANGE_SPECS[stackDepth]?.[heroPos] || NLH_RFI_RANGE_SPECS['100bb'].CO;
+  const compiled = {
+    pure: expandPreflopRange(spec.pure),
+    mixed: expandPreflopRange(spec.mixed),
+  };
+  COMPILED_PREFLOP_CACHE.set(key, compiled);
+  return compiled;
+}
+
+function getCompiledVsRFIEntry(stackDepth, heroPos, villainPos) {
+  const key = `VS:${stackDepth}:${heroPos}_vs_${villainPos}`;
+  if (COMPILED_PREFLOP_CACHE.has(key)) return COMPILED_PREFLOP_CACHE.get(key);
+  const spec =
+    NLH_VS_RFI_RANGE_SPECS[stackDepth]?.[`${heroPos}_vs_${villainPos}`] ||
+    NLH_VS_RFI_RANGE_SPECS['100bb'][`${heroPos}_vs_${villainPos}`] ||
+    NLH_VS_RFI_RANGE_SPECS['100bb'].BTN_vs_CO;
+  const compiled = {
+    threeBet: expandPreflopRange(spec.threeBet),
+    mixedThreeBetCall: expandPreflopRange(spec.mixedThreeBetCall),
+    mixedThreeBetFold: expandPreflopRange(spec.mixedThreeBetFold),
+    call: expandPreflopRange(spec.call),
+  };
+  COMPILED_PREFLOP_CACHE.set(key, compiled);
+  return compiled;
+}
+
+function computePreflopEVLossMap(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs) {
   const suited = r1Desc < r2Desc;
   const isPair = r1Desc === r2Desc;
-  const hiDesc = Math.min(r1Desc, r2Desc);
   const strength = scoreNLHCanonical(r1Desc, r2Desc, suited);
-  const stackMod = stackDepth === '20bb' ? (isPair || hiDesc <= 3 ? 4 : -5) : stackDepth === '40bb' ? 1 : 0;
-  const eff = strength + stackMod;
+  const round2 = (v) => Number(Math.max(0.05, v).toFixed(2));
 
-  if (scenario === 'RFI') {
-    const thresholds = { UTG: 69, HJ: 63, CO: 56, BTN: 43, SB: 46 };
-    const t = thresholds[position] || 56;
-    if (eff >= t + 4) {
-      return { primary: 'Raise', freqs: { Raise: 100, Call: 0, Fold: 0 }, reason: `Clear value/equity open from ${position} at ${stackDepth}.` };
+  if (sizing.isRFI) {
+    if (primary === 'Raise') {
+      const isMixed = freqs.Raise < 100;
+      const posMult = { UTG: 0.9, HJ: 0.96, CO: 1.04, BTN: 1.15, SB: 1.1 }[sizing.heroPos] || 1;
+      let foldLoss;
+      if (isMixed) {
+        foldLoss = 0.10 + Math.max(0, strength - 40) * 0.002;
+      } else if (handCode === 'AA') {
+        foldLoss = 5.45 * posMult;
+      } else if (handCode === 'KK') {
+        foldLoss = 4.35 * posMult;
+      } else if (strength >= 88) {
+        foldLoss = (2.25 + (strength - 88) * 0.14) * posMult;
+      } else {
+        foldLoss = (0.30 + Math.max(0, strength - 48) * 0.036) * posMult;
+      }
+      return { Raise: 0, Fold: round2(foldLoss) };
     }
-    if (eff >= t - 2) {
-      return { primary: 'Raise', freqs: { Raise: 65, Call: 0, Fold: 35 }, reason: `Borderline mixed-frequency open from ${position}; profits from fold equity and playability.` };
-    }
-    return { primary: 'Fold', freqs: { Raise: 0, Call: 0, Fold: 100 }, reason: `Too weak to profitably RFI from ${position} at ${stackDepth} given players left to act.` };
-  }
-
-  if (scenario === 'Cold-Call') {
-    if (eff >= 84) {
-      return { primary: '3-Bet', freqs: { '3-Bet': 95, Call: 5, Fold: 0 }, reason: `Too strong to flat—3-bet from ${position} for value and isolation.` };
-    }
-    const callFloor = position === 'BTN' ? 58 : position === 'CO' ? 63 : 68;
-    if (eff >= callFloor && (isPair || suited || eff >= 72)) {
-      return { primary: 'Call', freqs: { '3-Bet': 10, Call: 90, Fold: 0 }, reason: `Strong implied-odds / equity-realization flat call from ${position} at ${stackDepth}.` };
-    }
-    return { primary: 'Fold', freqs: { '3-Bet': 0, Call: 0, Fold: 100 }, reason: `Facing an open from ${position}, flatting this combo gets squeezed or dominated too often.` };
-  }
-
-  if (scenario === '3-Bet') {
-    const valueT = position === 'BB' || position === 'SB' ? 81 : 83;
-    const bluffLow = position === 'BTN' || position === 'SB' ? 62 : 66;
-    if (eff >= valueT) {
-      return { primary: '3-Bet', freqs: { '3-Bet': 100, Call: 0, Fold: 0 }, reason: `Premium value 3-bet from ${position} for isolation and pot-building.` };
-    }
-    if (suited && eff >= bluffLow && eff < valueT - 8 && (hiDesc === 0 || Math.abs(r1Desc - r2Desc) <= 2)) {
-      return { primary: '3-Bet', freqs: { '3-Bet': 70, Call: 20, Fold: 10 }, reason: `Ideal polarized 3-bet bluff/semi-bluff with blocker value or board coverage.` };
-    }
-    if (eff >= 66 && position !== 'SB') {
-      return { primary: 'Call', freqs: { '3-Bet': 15, Call: 85, Fold: 0 }, reason: `Strong medium-strength hand that realizes equity better as a flat call in position.` };
-    }
-    return { primary: 'Fold', freqs: { '3-Bet': 0, Call: 0, Fold: 100 }, reason: `Dominated vs. open-raise range; folding preserves EV.` };
+    const playersBehind = 5 - PREFLOP_ORDER.indexOf(sizing.heroPos);
+    const weakness = Math.max(4, 72 - strength);
+    const raiseLoss = 0.18 + (weakness / 58) * (0.85 + playersBehind * 0.18);
+    return { Fold: 0, Raise: round2(raiseLoss) };
   }
 
-  // BB Defense
-  if (eff >= 84) {
-    return { primary: '3-Bet', freqs: { '3-Bet': 95, Call: 5, Fold: 0 }, reason: `Clear value 3-bet from the Big Blind against an open.` };
+  // Hero vs. Villain Open-Raise (Fold / Call / 3-Bet)
+  const isSBNoFlat = sizing.heroPos === 'SB';
+  const stackJamFactor = stackDepth === '20bb' ? 1.32 : stackDepth === '40bb' ? 1.08 : 1.0;
+
+  if (primary === '3-Bet') {
+    const foldFreq = freqs.Fold || 0;
+    const callFreq = freqs.Call || 0;
+
+    let foldLoss;
+    if (foldFreq > 0) {
+      foldLoss = 0.14 + Math.max(0, strength - 55) * 0.004;
+    } else if (handCode === 'AA') {
+      foldLoss = 7.20;
+    } else if (handCode === 'KK') {
+      foldLoss = 5.55;
+    } else if (strength >= 86) {
+      foldLoss = 2.35 + (strength - 86) * 0.16;
+    } else if (strength >= 76) {
+      foldLoss = 1.05 + (strength - 76) * 0.11;
+    } else {
+      foldLoss = 0.36 + Math.max(0, strength - 56) * 0.025;
+    }
+
+    let callLoss;
+    if (callFreq >= 25) {
+      callLoss = 0.11 + (isPair ? 0.03 : 0.05);
+    } else if (isSBNoFlat) {
+      callLoss = handCode === 'AA' || handCode === 'KK'
+        ? 2.25
+        : strength >= 76
+        ? 0.46 + (strength - 76) * 0.035
+        : 0.36;
+    } else if (sizing.isJam) {
+      callLoss = strength >= 82 ? 1.35 : 0.62;
+    } else {
+      callLoss = handCode === 'AA' || handCode === 'KK'
+        ? 1.95
+        : strength >= 82
+        ? 0.78 + (strength - 82) * 0.05
+        : 0.32;
+    }
+
+    return {
+      '3-Bet': 0,
+      Call: round2(callLoss),
+      Fold: round2(foldLoss),
+    };
   }
-  if (eff >= 45 || (suited && eff >= 38)) {
-    return { primary: 'Call', freqs: { '3-Bet': 5, Call: 95, Fold: 0 }, reason: `Pot odds in the BB closing the action justify defending this hand.` };
+
+  if (primary === 'Call') {
+    const potOddsBonus = sizing.heroPos === 'BB' ? 0.14 : 0;
+    const foldLoss = 0.22 + potOddsBonus + Math.max(0, strength - 42) * 0.016;
+    const epPenalty = ['UTG', 'HJ'].includes(sizing.villainPos) ? 0.32 : 0.12;
+    const threeBetLoss = (0.44 + epPenalty + Math.max(0, 78 - strength) * 0.018) * stackJamFactor;
+    return {
+      Call: 0,
+      Fold: round2(foldLoss),
+      '3-Bet': round2(threeBetLoss),
+    };
   }
-  return { primary: 'Fold', freqs: { '3-Bet': 0, Call: 0, Fold: 100 }, reason: `Even with BB discount, this combo under-realizes equity out of position.` };
+
+  // primary === 'Fold'
+  const weakness = Math.max(5, 74 - strength);
+  const posRisk = isSBNoFlat ? 0.35 : !sizing.heroIsIP && sizing.heroPos !== 'BB' ? 0.28 : 0.12;
+  const callLoss = 0.24 + posRisk + (weakness / 60) * (sizing.callAdditional * 0.62 + 0.35);
+  const threeBetLoss = (0.48 + (weakness / 58) * (2.25 + (['UTG', 'HJ'].includes(sizing.villainPos) ? 0.65 : 0.2))) * stackJamFactor;
+
+  return {
+    Fold: 0,
+    Call: round2(callLoss),
+    '3-Bet': round2(threeBetLoss),
+  };
+}
+
+function buildPreflopReason(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs) {
+  const suited = r1Desc < r2Desc;
+  const isPair = r1Desc === r2Desc;
+  const hiRank = RANK_DESC[Math.min(r1Desc, r2Desc)];
+  const strength = scoreNLHCanonical(r1Desc, r2Desc, suited);
+
+  if (sizing.isRFI) {
+    const playersLeft = 5 - PREFLOP_ORDER.indexOf(sizing.heroPos);
+    if (primary === 'Raise') {
+      if (freqs.Raise < 100) {
+        return `${sizing.heroPos} RFI (${sizing.openStr} at ${stackDepth}): ${handCode} sits right on ${sizing.heroPos}'s GTO opening boundary (${freqs.Raise}% Raise / ${freqs.Fold}% Fold), mixing opens for board coverage and fold equity against ${playersLeft} remaining ${playersLeft === 1 ? 'player' : 'players'}.`;
+      }
+      return `${sizing.heroPos} RFI (${sizing.openStr} at ${stackDepth}): ${handCode} is a pure open-raise—strong raw equity and postflop playability outperform the ${playersLeft} ${playersLeft === 1 ? 'blind' : 'players'} left to act.`;
+    }
+    if (stackDepth === '20bb' && isPair) {
+      return `${sizing.heroPos} RFI (${sizing.openStr} at 20bb): Small pair ${handCode} lacks set-mining implied odds at 20bb and cannot profitably call a 3-bet shove from ${playersLeft} players behind—pure fold.`;
+    }
+    return `${sizing.heroPos} RFI (${sizing.openStr} at ${stackDepth}): ${handCode} lacks the equity and playability required to open into ${playersLeft} remaining ${playersLeft === 1 ? 'player' : 'players'} without getting dominated or 3-bet off its equity.`;
+  }
+
+  const spotHeader = `${sizing.heroPos} vs. ${sizing.villainPos} ${sizing.openStr} open (${stackDepth})`;
+
+  if (sizing.heroPos === 'SB') {
+    if (primary === '3-Bet') {
+      const mixTag = freqs.Fold > 0 ? ` (${freqs['3-Bet']}% 3-Bet / ${freqs.Fold}% Fold mix)` : '';
+      if (sizing.isJam) {
+        return `${spotHeader}: 3-bet jam ${handCode} for 20bb${mixTag}. From the SB at 20bb, jamming denies equity out of position and punishes ${sizing.villainPos}'s 2bb min-open range directly.`;
+      }
+      return `${spotHeader}: 3-bet ${handCode} to ${sizing.threeBetStr}${mixTag}. At ${stackDepth} 6-Max, SB employs a strict 3-bet-or-fold strategy (0% flatting) to avoid playing capped OOP pots with BB left to squeeze—${handCode} plays cleanly as a linear 3-bet vs. ${sizing.villainPos}.`;
+    }
+    return `${spotHeader}: Fold ${handCode}. SB avoids cold-calling OOP against ${sizing.villainPos}'s open with BB behind, and ${handCode} falls below SB's ${stackDepth} 3-bet threshold.`;
+  }
+
+  if (sizing.heroPos === 'BB') {
+    const totalPotIfCall = sizing.openSize * 2 + 0.5;
+    const potOddsPct = Math.round((sizing.callAdditional / totalPotIfCall) * 100);
+    if (primary === '3-Bet') {
+      const mixTag = freqs.Call > 0 ? ` (${freqs['3-Bet']}% 3-Bet / ${freqs.Call}% Call)` : '';
+      if (sizing.isJam) {
+        return `${spotHeader}: 3-bet jam ${handCode} for 20bb${mixTag}, maximizing fold equity and denying postflop positional advantage to ${sizing.villainPos}.`;
+      }
+      const motive = strength >= 80
+        ? `extracts immediate value and builds the pot`
+        : hiRank === 'A' || hiRank === 'K'
+        ? `uses top-card blockers to force folds from ${sizing.villainPos}'s medium opens`
+        : `adds polarized board coverage across low/connected textures`;
+      return `${spotHeader}: 3-bet ${handCode} to ${sizing.threeBetStr} (${sizing.heroIsIP ? 'IP BvB' : 'OOP'})${mixTag}—${motive}.`;
+    }
+    if (primary === 'Call') {
+      return `${spotHeader}: Call ${formatBBAmount(sizing.callAdditional)}bb more (${potOddsPct}% pot odds, closing preflop action). ${handCode} realizes enough ${suited ? 'suited ' : isPair ? 'pair ' : ''}equity against ${sizing.villainPos}'s opening range without bloating the pot into stronger hands.`;
+    }
+    return `${spotHeader}: Fold ${handCode}. Even closing action with ${potOddsPct}% pot odds, ${handCode} is too disconnected/dominated to realize equity ${sizing.heroIsIP ? 'against SB\'s 3bb sizing' : `out of position vs. ${sizing.villainPos}`}.`;
+  }
+
+  // IP Seats: HJ, CO, BTN facing earlier Villain open
+  if (primary === '3-Bet') {
+    const mixTag = freqs.Call > 0 ? ` (${freqs['3-Bet']}% 3-Bet / ${freqs.Call}% Call)` : '';
+    if (sizing.isJam) {
+      return `${spotHeader}: 3-bet jam ${handCode} for 20bb${mixTag}—captures dead money immediately while holding strong equity when called by ${sizing.villainPos}.`;
+    }
+    const role = strength >= 81
+      ? `isolates ${sizing.villainPos} in position for value and denies blinds' squeeze equity`
+      : `functions as a high-EV IP 3-bet bluff/semi-bluff with blocker removal and playability`;
+    return `${spotHeader}: 3-bet ${handCode} to ${sizing.threeBetStr} IP${mixTag}—${role}.`;
+  }
+
+  if (primary === 'Call') {
+    return `${spotHeader}: Flat-call ${sizing.openStr} in position with ${handCode}. Positional advantage lets this ${isPair ? 'pocket pair' : suited ? 'suited combo' : 'broadway hand'} over-realize equity postflop without inflating the pot against ${sizing.villainPos}'s 4-bet range.`;
+  }
+
+  return `${spotHeader}: Fold ${handCode}. Calling risks domination vs. ${sizing.villainPos}'s range and aggressive squeezes from remaining players behind, while 3-betting over-bluffs low-blocker combos.`;
+}
+
+function getPreflopChoiceCoachNote(gto, choice) {
+  if (!gto || !choice || choice === gto.primary) return gto?.reason || '';
+  const { sizing, handCode, stackDepth, freqs } = gto;
+  const lossStr = (gto.evLossMap[choice] ?? 0).toFixed(2);
+  let deltaNote = '';
+
+  if (sizing.isRFI) {
+    deltaNote =
+      choice === 'Fold'
+        ? `Folding ${handCode} forfeits +${lossStr}bb of opening EV from ${sizing.heroPos}.`
+        : `Opening ${handCode} from ${sizing.heroPos} leaks -${lossStr}bb against remaining defenders and 3-bettors.`;
+  } else if (choice === 'Call' && sizing.heroPos === 'SB') {
+    deltaNote = `Cold-calling ${handCode} in SB at ${stackDepth} leaks -${lossStr}bb (capped OOP range + BB squeeze threat); SB plays 3-bet-or-fold here.`;
+  } else if (choice === 'Fold') {
+    deltaNote = `Folding ${handCode} surrenders +${lossStr}bb of profitable ${gto.primary === '3-Bet' ? '3-betting' : 'defending'} EV vs. ${sizing.villainPos}.`;
+  } else if (choice === '3-Bet') {
+    deltaNote = `3-betting ${handCode} (${sizing.threeBetStr}) vs. ${sizing.villainPos} leaks -${lossStr}bb compared to ${gto.primary}${freqs[choice] > 0 ? ` (minor ${freqs[choice]}% mix)` : '—isolates you against stronger continuing hands'}.`;
+  } else if (choice === 'Call') {
+    deltaNote =
+      gto.primary === '3-Bet'
+        ? `Flatting ${handCode} instead of 3-betting (${sizing.threeBetStr}) costs -${lossStr}bb${freqs.Call > 0 ? ` (${freqs.Call}% secondary mix)` : ' by missing value/fold equity and inviting squeezes'}.`
+        : `Calling ${sizing.openStr} with ${handCode} vs. ${sizing.villainPos} loses -${lossStr}bb due to domination and poor equity realization.`;
+  }
+
+  return deltaNote ? `${deltaNote} ${gto.reason}` : gto.reason;
+}
+
+function getNLHGTOAction(r1Desc, r2Desc, position, scenario, stackDepth, villainPos = null) {
+  const handCode = getNLHHandCode(r1Desc, r2Desc);
+  const sizing = getPreflopSizingInfo(position, villainPos, scenario, stackDepth);
+
+  if (sizing.isRFI) {
+    const rfi = getCompiledRFIEntry(stackDepth, position);
+    let primary = 'Fold';
+    let freqs = { Raise: 0, Fold: 100 };
+    if (rfi.pure.has(handCode)) {
+      primary = 'Raise';
+      freqs = { Raise: 100, Fold: 0 };
+    } else if (rfi.mixed.has(handCode)) {
+      primary = 'Raise';
+      freqs = { Raise: 65, Fold: 35 };
+    }
+    const evLossMap = computePreflopEVLossMap(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs);
+    const reason = buildPreflopReason(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs);
+    return { primary, freqs, evLossMap, reason, handCode, sizing, stackDepth };
+  }
+
+  const vsRfi = getCompiledVsRFIEntry(stackDepth, position, sizing.villainPos);
+  let primary = 'Fold';
+  let freqs = { '3-Bet': 0, Call: 0, Fold: 100 };
+
+  if (vsRfi.threeBet.has(handCode)) {
+    primary = '3-Bet';
+    freqs = { '3-Bet': 100, Call: 0, Fold: 0 };
+  } else if (vsRfi.mixedThreeBetCall.has(handCode)) {
+    primary = '3-Bet';
+    freqs = { '3-Bet': 70, Call: 30, Fold: 0 };
+  } else if (vsRfi.mixedThreeBetFold.has(handCode)) {
+    primary = '3-Bet';
+    freqs = { '3-Bet': 65, Call: 0, Fold: 35 };
+  } else if (vsRfi.call.has(handCode)) {
+    primary = 'Call';
+    freqs = { '3-Bet': 0, Call: 100, Fold: 0 };
+  }
+
+  const evLossMap = computePreflopEVLossMap(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs);
+  const reason = buildPreflopReason(r1Desc, r2Desc, handCode, sizing, stackDepth, primary, freqs);
+  return { primary, freqs, evLossMap, reason, handCode, sizing, stackDepth };
 }
 
 function analyzePLOHand(cards, position = 'CO') {
@@ -1723,6 +2331,7 @@ function getPreflopLeakCategory(variant, scenario) {
 function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset, onConsumePreset }) {
   const [subMode, setSubMode] = useState('drill'); // 'drill' | 'matrix' | 'paint'
   const [position, setPosition] = useState('CO');
+  const [villainPos, setVillainPos] = useState('HJ');
   const [scenario, setScenario] = useState('RFI');
   const [stackDepth, setStackDepth] = useState('100bb');
   const [selectedCoords, setSelectedCoords] = useState(null);
@@ -1738,11 +2347,16 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
     if (!preset?.scenario) return;
     setScenario(preset.scenario);
     const nextValid = SCENARIO_VALID_POSITIONS[preset.scenario] || POSITIONS;
-    setPosition((p) => (nextValid.includes(p) ? p : nextValid[0]));
+    const resolvedHero = nextValid.includes(position) ? position : nextValid[0];
+    setPosition(resolvedHero);
+    if (preset.scenario !== 'RFI') {
+      const nextVillains = getValidVillainPositions(resolvedHero);
+      setVillainPos((prevV) => (nextVillains.includes(prevV) ? prevV : nextVillains[nextVillains.length - 1] || 'UTG'));
+    }
     setSubMode('drill');
     setPaintGrade(null);
     onConsumePreset?.();
-  }, [preset, onConsumePreset]);
+  }, [preset, position, onConsumePreset]);
 
   // Clear drag-paint state even if pointer is released outside the grid
   useEffect(() => {
@@ -1757,15 +2371,53 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
 
   const validPositions = SCENARIO_VALID_POSITIONS[scenario] || POSITIONS;
   const activePosition = validPositions.includes(position) ? position : validPositions[0];
+  const validVillains = useMemo(
+    () => (scenario === 'RFI' ? [] : getValidVillainPositions(activePosition)),
+    [scenario, activePosition]
+  );
+  const activeVillain =
+    scenario === 'RFI'
+      ? null
+      : validVillains.includes(villainPos)
+      ? villainPos
+      : validVillains[validVillains.length - 1] || null;
+
+  const activeStudySizing = useMemo(
+    () => getPreflopSizingInfo(activePosition, activeVillain, scenario, stackDepth),
+    [activePosition, activeVillain, scenario, stackDepth]
+  );
+
+  // Full 169-cell normalized matrix for the active (Hero, Villain, Scenario, Stack) spot
+  const matrixData = useMemo(() => {
+    let aggrCombos = 0;
+    let callCombos = 0;
+    const grid = RANK_DESC.map((_, r) =>
+      RANK_DESC.map((__, c) => {
+        const gto = getNLHGTOAction(r, c, activePosition, scenario, stackDepth, activeVillain);
+        const weight = r === c ? 6 : r < c ? 4 : 12;
+        if (scenario === 'RFI') {
+          aggrCombos += weight * ((gto.freqs.Raise || 0) / 100);
+        } else {
+          aggrCombos += weight * ((gto.freqs['3-Bet'] || 0) / 100);
+          callCombos += weight * ((gto.freqs.Call || 0) / 100);
+        }
+        return gto;
+      })
+    );
+    const aggrPct = ((aggrCombos / 1326) * 100).toFixed(1);
+    const callPct = ((callCombos / 1326) * 100).toFixed(1);
+    const foldPct = Math.max(0, 100 - Number(aggrPct) - Number(callPct)).toFixed(1);
+    return { grid, aggrPct, callPct, foldPct };
+  }, [activePosition, activeVillain, scenario, stackDepth]);
 
   const selectedCell = useMemo(() => {
     if (!selectedCoords) return null;
     const { r, c } = selectedCoords;
     return {
       code: getNLHHandCode(r, c),
-      gto: getNLHGTOAction(r, c, activePosition, scenario, stackDepth),
+      gto: matrixData.grid[r][c],
     };
-  }, [selectedCoords, activePosition, scenario, stackDepth]);
+  }, [selectedCoords, matrixData]);
 
   const dealNewDrill = useCallback((silent = false) => {
     if (silent !== true) soundEngine.playCard();
@@ -1774,18 +2426,27 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
       const pos = POSITIONS[Math.floor(Math.random() * POSITIONS.length)];
       const cards = deck.slice(0, 4);
       const analysis = analyzePLOHand(cards, pos);
-      setDrillHand({ variant: 'PLO', cards, pos, analysis });
+      setDrillHand({ variant: 'PLO', cards, pos, villainPos: null, analysis });
     } else {
       const pool = SCENARIO_VALID_POSITIONS[scenario] || POSITIONS;
       const pos = pool[Math.floor(Math.random() * pool.length)];
+      const vPool = scenario === 'RFI' ? [] : getValidVillainPositions(pos);
+      const vPos = vPool.length > 0 ? vPool[Math.floor(Math.random() * vPool.length)] : null;
       const cards = deck.slice(0, 2);
       const r1 = RANK_DESC.indexOf(cards[0].rank);
       const r2 = RANK_DESC.indexOf(cards[1].rank);
       const hi = Math.min(r1, r2);
       const lo = Math.max(r1, r2);
       const suited = cards[0].suit === cards[1].suit;
-      const gto = getNLHGTOAction(suited ? hi : lo, suited ? lo : hi, pos, scenario, stackDepth);
-      setDrillHand({ variant: 'NLH', cards, pos, gto });
+      const gto = getNLHGTOAction(suited ? hi : lo, suited ? lo : hi, pos, scenario, stackDepth, vPos);
+      setDrillHand({
+        variant: 'NLH',
+        cards,
+        pos,
+        villainPos: gto.sizing.villainPos,
+        sizing: gto.sizing,
+        gto,
+      });
     }
     setDrillResult(null);
   }, [variant, scenario, stackDepth]);
@@ -1794,18 +2455,30 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
     if (subMode === 'drill' || variant === 'PLO') dealNewDrill(true);
   }, [dealNewDrill, subMode, variant]);
 
-  const actionOptions = variant === 'PLO'
-    ? ['Fold', 'Call', 'Raise', '3-Bet']
-    : scenario === 'RFI'
-    ? ['Fold', 'Raise']
-    : ['Fold', 'Call', '3-Bet'];
+  const actionOptions = useMemo(
+    () =>
+      variant === 'PLO'
+        ? ['Fold', 'Call', 'Raise', '3-Bet']
+        : scenario === 'RFI'
+        ? ['Fold', 'Raise']
+        : ['Fold', 'Call', '3-Bet'],
+    [variant, scenario]
+  );
 
   const handleAnswer = useCallback(
     (choice) => {
       if (!drillHand || drillResult) return;
       const optimal = variant === 'PLO' ? drillHand.analysis.optimal : drillHand.gto.primary;
       const isCorrect = choice === optimal;
-      const evLoss = isCorrect ? 0 : choice === 'Fold' || optimal === 'Fold' ? 0.85 : 1.4;
+      const evLoss =
+        variant === 'PLO'
+          ? isCorrect ? 0 : choice === 'Fold' || optimal === 'Fold' ? 0.85 : 1.4
+          : isCorrect ? 0 : drillHand.gto.evLossMap[choice] ?? 0.85;
+      const reason =
+        variant === 'PLO'
+          ? drillHand.analysis.reason
+          : getPreflopChoiceCoachNote(drillHand.gto, choice);
+
       if (isCorrect) {
         soundEngine.playCorrect();
         triggerHaptic(20);
@@ -1819,16 +2492,17 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
           payload: {
             cards: drillHand.cards,
             pos: drillHand.pos,
+            villainPos: drillHand.villainPos || null,
+            openStr: drillHand.sizing?.openStr || null,
             scenario: variant === 'PLO' ? 'Open' : scenario,
             stackDepth,
             optimal,
-            reason: variant === 'PLO' ? drillHand.analysis.reason : drillHand.gto.reason,
+            reason,
             options: actionOptions,
           },
         });
       }
 
-      const reason = variant === 'PLO' ? drillHand.analysis.reason : drillHand.gto.reason;
       setDrillResult({ choice, optimal, isCorrect, evLoss, reason });
       onRecordDecision({
         skillKey: variant === 'PLO' ? 'plo' : 'preflop',
@@ -1900,7 +2574,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
     for (let r = 0; r < 13; r++) {
       for (let c = 0; c < 13; c++) {
         const code = getNLHHandCode(r, c);
-        const gto = getNLHGTOAction(r, c, activePosition, scenario, stackDepth);
+        const gto = matrixData.grid[r][c];
         const shouldPlay = gto.primary !== 'Fold';
         const didPaint = painted.has(code);
         if (shouldPlay) totalTarget++;
@@ -1929,9 +2603,30 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
   const handleScenarioChange = (nextScen) => {
     setScenario(nextScen);
     const nextValid = SCENARIO_VALID_POSITIONS[nextScen] || POSITIONS;
-    if (!nextValid.includes(position)) {
-      setPosition(nextValid[0]);
+    const nextHero = nextValid.includes(position) ? position : nextValid[0];
+    setPosition(nextHero);
+    if (nextScen !== 'RFI') {
+      const nextVillains = getValidVillainPositions(nextHero);
+      if (!nextVillains.includes(villainPos)) {
+        setVillainPos(nextVillains[nextVillains.length - 1] || 'UTG');
+      }
     }
+    resetPaint();
+  };
+
+  const handleHeroPositionSelect = (nextHero) => {
+    setPosition(nextHero);
+    if (scenario !== 'RFI') {
+      const nextVillains = getValidVillainPositions(nextHero);
+      if (!nextVillains.includes(villainPos)) {
+        setVillainPos(nextVillains[nextVillains.length - 1] || 'UTG');
+      }
+    }
+    resetPaint();
+  };
+
+  const handleVillainPositionSelect = (nextVillain) => {
+    setVillainPos(nextVillain);
     resetPaint();
   };
 
@@ -1995,18 +2690,46 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
         )}
 
         {variant === 'NLH' && (subMode === 'matrix' || subMode === 'paint') && (
-          <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 w-full justify-between sm:w-auto">
-            {validPositions.map((p) => (
-              <button
-                key={p}
-                onClick={() => { setPosition(p); resetPaint(); }}
-                className={`flex-1 sm:flex-none px-2.5 py-1 rounded text-xs font-mono font-bold transition ${
-                  activePosition === p ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {p}
-              </button>
-            ))}
+          <div className="w-full pt-1.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 flex-1 sm:flex-none">
+                <span className="px-1.5 text-[10px] font-mono uppercase tracking-wider text-slate-400">Hero</span>
+                {validPositions.map((p) => (
+                  <button
+                    key={`hero-${p}`}
+                    onClick={() => handleHeroPositionSelect(p)}
+                    className={`flex-1 sm:flex-none px-2.5 py-1 rounded text-xs font-mono font-bold transition ${
+                      activePosition === p ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+
+              {scenario !== 'RFI' && (
+                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 flex-1 sm:flex-none">
+                  <span className="px-1.5 text-[10px] font-mono uppercase tracking-wider text-amber-400/90">vs Open</span>
+                  {validVillains.map((vp) => (
+                    <button
+                      key={`vil-${vp}`}
+                      onClick={() => handleVillainPositionSelect(vp)}
+                      className={`flex-1 sm:flex-none px-2.5 py-1 rounded text-xs font-mono font-bold transition ${
+                        activeVillain === vp ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {vp}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[11px] text-amber-300 font-semibold">
+              {scenario === 'RFI'
+                ? `HERO: ${activePosition} • RFI ${activeStudySizing.openStr} Open • ${stackDepth}`
+                : `HERO: ${activePosition} • vs. ${activeVillain} ${activeStudySizing.openStr} Open • ${stackDepth}`}
+            </div>
           </div>
         )}
       </div>
@@ -2014,11 +2737,45 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
       {/* NLH 13x13 Study OR Paint-the-Range Quiz */}
       {variant === 'NLH' && (subMode === 'matrix' || subMode === 'paint') ? (
         <div className="space-y-3">
+          {subMode === 'matrix' && (
+            <div className="bg-[#111827] border border-slate-800 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span className="text-slate-300 font-semibold">
+                {scenario === 'RFI'
+                  ? `${activePosition} Open (${activeStudySizing.openStr})`
+                  : `${activePosition} vs. ${activeVillain} ${activeStudySizing.openStr} Open (3-Bet ${activeStudySizing.threeBetStr})`}
+              </span>
+              <div className="flex flex-wrap items-center gap-2.5 text-[11px] tabular-nums">
+                <span className="flex items-center gap-1.5 text-emerald-300">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" />
+                  {scenario === 'RFI' ? 'Raise' : '3-Bet'}: <strong>{matrixData.aggrPct}%</strong>
+                </span>
+                {scenario !== 'RFI' && (
+                  <span className="flex items-center gap-1.5 text-amber-300">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block" />
+                    Call: <strong>{matrixData.callPct}%</strong>
+                  </span>
+                )}
+                <span className="flex items-center gap-1.5 text-slate-400">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-slate-700 inline-block" />
+                  Fold: <strong>{matrixData.foldPct}%</strong>
+                </span>
+              </div>
+            </div>
+          )}
+
           {subMode === 'paint' && (
             <div className="bg-[#111827] border border-emerald-500/30 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs sm:text-sm text-slate-200 flex items-center gap-2">
                 <Paintbrush className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Tap or drag to paint the GTO <strong>{activePosition} {scenario}</strong> ({stackDepth}) continuing range.</span>
+                <span>
+                  Tap or drag to paint the GTO{' '}
+                  <strong>
+                    {scenario === 'RFI'
+                      ? `${activePosition} RFI (${activeStudySizing.openStr} Open)`
+                      : `${activePosition} vs. ${activeVillain} ${activeStudySizing.openStr} Open`}
+                  </strong>{' '}
+                  ({stackDepth}) continuing range{scenario !== 'RFI' ? ' (3-Bet + Call)' : ''}.
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 <button onClick={resetPaint} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold">
@@ -2055,7 +2812,7 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
               {RANK_DESC.map((_, r) =>
                 RANK_DESC.map((__, c) => {
                   const code = getNLHHandCode(r, c);
-                  const gto = getNLHGTOAction(r, c, activePosition, scenario, stackDepth);
+                  const gto = matrixData.grid[r][c];
                   let bg = 'bg-slate-800/80 text-slate-400';
 
                   if (subMode === 'matrix') {
@@ -2099,27 +2856,35 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
           {subMode === 'matrix' && (
             <div className="bg-[#111827] border border-slate-800 rounded-xl p-3.5">
               {selectedCell ? (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-center gap-3">
-                    <span className="text-xl font-mono font-bold text-white bg-slate-900 px-3 py-1 rounded-lg border border-slate-700">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3">
+                    <span className="text-xl font-mono font-bold text-white bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-700 shrink-0">
                       {selectedCell.code}
                     </span>
-                    <div>
-                      <div className="text-xs font-bold uppercase text-emerald-400">{selectedCell.gto.primary}</div>
-                      <div className="text-xs text-slate-300">{selectedCell.gto.reason}</div>
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-bold uppercase text-emerald-400">
+                        {selectedCell.gto.sizing.actionDisplayLabels[selectedCell.gto.primary] || selectedCell.gto.primary}
+                      </div>
+                      <div className="text-xs text-slate-300 leading-relaxed">{selectedCell.gto.reason}</div>
                     </div>
                   </div>
-                  <div className="flex gap-2 font-mono text-[11px] shrink-0">
-                    {Object.entries(selectedCell.gto.freqs).map(([k, v]) => (
-                      <span key={k} className="px-2 py-1 rounded bg-slate-900 border border-slate-800 text-slate-300">
-                        {k}: <strong className="text-white">{v}%</strong>
-                      </span>
-                    ))}
+                  <div className="flex flex-wrap gap-1.5 font-mono text-[11px] shrink-0">
+                    {Object.entries(selectedCell.gto.freqs).map(([k, v]) => {
+                      const loss = selectedCell.gto.evLossMap?.[k] ?? 0;
+                      return (
+                        <span key={k} className="px-2 py-1 rounded bg-slate-900 border border-slate-800 text-slate-300 tabular-nums">
+                          {k}: <strong className="text-white">{v}%</strong>{' '}
+                          <span className={loss === 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            ({loss === 0 ? '0.00' : `-${loss.toFixed(2)}`}bb)
+                          </span>
+                        </span>
+                      );
+                    })}
                   </div>
                 </div>
               ) : (
                 <div className="text-xs text-slate-400 text-center">
-                  Tap any cell above to inspect GTO frequencies and strategic rationale.
+                  Tap any cell above to inspect GTO frequencies, EV deltas, and strategic rationale.
                 </div>
               )}
             </div>
@@ -2143,12 +2908,26 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
                 <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-emerald-500/40 text-emerald-300 font-mono text-xs font-bold">
                   6-MAX • {variant}
                 </span>
-                <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
-                  HERO: {drillHand.pos}
-                </span>
-                {variant === 'NLH' && (
-                  <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-slate-700 text-slate-300 font-mono text-xs">
-                    {scenario} • {stackDepth}
+                {variant === 'NLH' && drillHand.sizing ? (
+                  drillHand.sizing.isRFI ? (
+                    <>
+                      <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                        HERO: {drillHand.pos} • RFI {drillHand.sizing.openStr} Open • {stackDepth}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                        HERO: {drillHand.pos} • vs. {drillHand.villainPos} {drillHand.sizing.openStr} Open • {stackDepth}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-950/75 border border-slate-700 text-slate-300 font-mono text-xs">
+                        {scenario}
+                      </span>
+                    </>
+                  )
+                ) : (
+                  <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                    HERO: {drillHand.pos}
                   </span>
                 )}
               </div>
@@ -2182,21 +2961,31 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
               {actionOptions.map((act, idx) => {
                 const isSelected = drillResult?.choice === act;
                 const isOptimal = drillResult?.optimal === act;
+                const subLabel = variant === 'NLH' ? drillHand.sizing?.actionSubLabels?.[act] : null;
+                const actEvLoss = variant === 'NLH' && drillResult ? drillHand.gto?.evLossMap?.[act] : null;
                 let style = 'bg-slate-950/85 hover:bg-slate-900 border-slate-700 text-white';
                 if (drillResult) {
                   if (isOptimal) style = 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold';
                   else if (isSelected && !drillResult.isCorrect) style = 'bg-rose-500/85 text-white border-rose-400';
-                  else style = 'bg-slate-950/40 text-slate-500 border-slate-800';
+                  else style = 'bg-slate-950/40 text-slate-400 border-slate-800';
                 }
                 return (
                   <button
                     key={act}
                     disabled={!!drillResult}
                     onClick={() => handleAnswer(act)}
-                    className={`min-h-[54px] px-4 rounded-xl border font-bold text-sm sm:text-base transition active:scale-95 touch-manipulation flex items-center justify-center gap-1.5 ${style}`}
+                    className={`min-h-[54px] px-3 sm:px-4 py-1.5 rounded-xl border font-bold text-sm sm:text-base transition active:scale-95 touch-manipulation flex flex-col items-center justify-center leading-tight ${style}`}
                   >
-                    <span className="hidden sm:inline text-[11px] font-mono opacity-60">[{idx + 1}]</span>
-                    {act}
+                    <span className="flex items-center gap-1.5">
+                      <span className="hidden sm:inline text-[11px] font-mono opacity-60">[{idx + 1}]</span>
+                      <span>{act}</span>
+                      {subLabel && <span className="text-[11px] sm:text-xs font-mono opacity-80">{subLabel}</span>}
+                    </span>
+                    {actEvLoss !== null && actEvLoss !== undefined && (
+                      <span className="text-[10px] font-mono opacity-85 mt-0.5 tabular-nums">
+                        {actEvLoss === 0 ? '0.00bb' : `-${actEvLoss.toFixed(2)}bb`}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -2204,14 +2993,29 @@ function PreflopDojo({ variant, fourColor, onRecordDecision, onQueueSRS, preset,
 
             {drillResult && (
               <div className="mt-5 bg-slate-950/90 border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`text-sm font-bold ${drillResult.isCorrect ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {drillResult.isCorrect ? 'OPTIMAL PLAY' : `LEAK (Best: ${drillResult.optimal})`}
+                      {drillResult.isCorrect
+                        ? 'OPTIMAL PLAY'
+                        : `LEAK (Best: ${
+                            variant === 'NLH'
+                              ? drillHand.sizing?.actionDisplayLabels?.[drillResult.optimal] || drillResult.optimal
+                              : drillResult.optimal
+                          })`}
                     </span>
                     <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-400 tabular-nums">
                       EV: -{drillResult.evLoss.toFixed(2)}bb
                     </span>
+                    {variant === 'NLH' && drillHand.gto && (
+                      <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                        {Object.entries(drillHand.gto.freqs).map(([k, v]) => (
+                          <span key={k} className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
+                            {k} {v}%
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{drillResult.reason}</p>
                 </div>
@@ -3927,7 +4731,9 @@ function SRSLeakQueue({ srsQueue, fourColor, onResolveSRS, onClose }) {
 
       <p className="text-sm sm:text-base font-semibold text-white text-center">
         {current.type === 'preflop'
-          ? `Hero in ${p.pos} (${p.scenario || 'Open'} ${p.stackDepth || ''}). Fix this -${current.evLoss}bb leak:`
+          ? p.villainPos
+            ? `HERO: ${p.pos} • vs. ${p.villainPos} ${p.openStr || '2.5bb'} Open • ${p.stackDepth || '100bb'}. Fix this -${Number(current.evLoss).toFixed(2)}bb leak:`
+            : `Hero in ${p.pos} (${p.scenario || 'Open'}${p.openStr ? ` ${p.openStr}` : ''} ${p.stackDepth || ''}). Fix this -${Number(current.evLoss).toFixed(2)}bb leak:`
           : current.type === 'postflop'
           ? `Hero ${p.heroPos} (${p.heroIsIP ? 'IP' : 'OOP'}) vs ${p.villainPos} (${p.profile?.name || 'GTO'}) · ${p.handLabel}. Best play?`
           : p.prompt}
@@ -4274,7 +5080,7 @@ export default function App() {
       type === 'blocker'
         ? `blocker:${payload.prompt}`
         : type === 'preflop'
-        ? `preflop:${v}:${payload.pos}:${payload.scenario}:${payload.cards.map((c) => c.id).join('')}`
+        ? `preflop:${v}:${payload.pos}:${payload.villainPos || 'RFI'}:${payload.stackDepth || '100bb'}:${payload.scenario}:${payload.cards.map((c) => c.id).join('')}`
         : `postflop:${v}:${payload.heroPos}:${payload.villainPos}:${payload.board.map((c) => c.id).join('')}:${payload.heroHole.map((c) => c.id).join('')}`;
 
     setProgress((prev) => {
